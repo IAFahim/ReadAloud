@@ -6,9 +6,13 @@ public sealed class Settings
 {
     public double Speed { get; set; } = 2.5;  // playback tempo multiplier, 0.5 .. 3.0
     public double Pitch { get; set; } = 1.0;  // 1.0 = natural
-    public string Engine { get; set; } = "google";  // "google" | "inflect" | "spd"
+    public string Engine { get; set; } = "mimo";  // "mimo" | "google" | "inflect" | "spd"
     public string GoogleLang { get; set; } = "en";
     public int SpdRate { get; set; } = 0;     // -100..100, spd engine only
+    // MiMo (Xiaomi) cloud voice, free for now: key from MIMO_API_KEY env or MimoApiKey here.
+    // MimoStyle is an optional delivery hint, e.g. "calm documentary narrator".
+    public string MimoApiKey { get; set; } = "";
+    public string MimoStyle { get; set; } = "";
     // Inflect-Micro-v2 (local neural): seed fixes the random sample; variation is steadiness (0..1)
     public int InflectSeed { get; set; } = 7;
     public double InflectVariation { get; set; } = 0.667;
@@ -98,9 +102,9 @@ public sealed class Settings
             Pitch = 1.0;
         }
 
-        if (Engine is not ("google" or "inflect" or "spd"))
+        if (Engine is not ("mimo" or "google" or "inflect" or "spd"))
         {
-            Engine = "google";
+            Engine = "mimo";
         }
 
         if (string.IsNullOrWhiteSpace(WiggleFeel))

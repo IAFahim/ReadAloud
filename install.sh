@@ -95,9 +95,11 @@ import json, sys
 s = {
   "Speed": 2.5,
   "Pitch": 1.0,
-  "Engine": "google",
+  "Engine": "mimo",
   "GoogleLang": "en",
   "SpdRate": 0,
+  "MimoApiKey": "",
+  "MimoStyle": "",
   "InflectSeed": 7,
   "InflectVariation": 0.667,
   "MuteClaude": True,

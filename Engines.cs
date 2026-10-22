@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 // Speech engines. Program.cs picks one from Settings.Engine and falls back to spd when it goes quiet.
@@ -9,8 +10,122 @@ public interface ISpeechEngine
     bool Speak(string text, Settings s);
 }
 
+// Engine whose first chunk takes seconds to arrive (cloud neural TTS: ~3-5s for MiMo).
+// Hybrid pairs it with an ILeadInEngine so long reads open instantly instead of dead air.
+public interface ISlowStartEngine : ISpeechEngine
+{
+    double FirstChunkLatencySeconds { get; }
+    // false = hybrid skips straight to the lead for the whole read (no key, quota out…)
+    bool IsUsable(Settings s);
+    // Start synthesizing chunks[start..start+count) NOW, in parallel with the lead's
+    // playback. Opaque handle — the engine decides what it stashes; null = nothing warmed.
+    object? Prewarm(IList<string> chunks, int start, int count, Settings s);
+    // Speak chunks[start..], consuming a handle from Prewarm. Same contract as Speak:
+    // false = nothing spoken; failing mid-run hands the rest to the offline voice.
+    bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm);
+}
+
+// Engine cheap enough to have audio playing in under a second — the hybrid's opener.
+public interface ILeadInEngine : ISpeechEngine
+{
+    // Play chunks[0..take). Returns how many actually played; -1 = the first chunk never
+    // arrived (nothing heard, caller falls back). Failing mid-lead hands the lead
+    // remainder to the offline voice rather than dropping it.
+    int SpeakLead(IList<string> chunks, int take, Settings s);
+}
+
+// The hybrid hand-off, in three parts:
+//
+//   [lead engine: opening chunks play NOW] → [primary: prewarmed chunks, ready] → [primary: streams the rest]
+//
+// Short reads (over before the slow engine would even speak) skip the primary entirely —
+// a 3-5s stall buys nothing on one sentence. If the primary dies, the lead quietly
+// becomes the whole read: the hybrid never turns a working opener into silence.
+// Any engine can join: implement ISlowStartEngine (primary) or ILeadInEngine (opener).
+internal static class Hybrid
+{
+    private static readonly ILeadInEngine[] Leads = [new GoogleEngine()];
+
+    public static bool UsesLeadIn(ISpeechEngine primary) =>
+        primary is ISlowStartEngine && FindLead(primary) != null;
+
+    public static bool Speak(ISpeechEngine primary, string text, Settings s)
+    {
+        ISlowStartEngine slow = (ISlowStartEngine)primary;
+        ILeadInEngine lead = FindLead(primary)!;
+
+        if (!slow.IsUsable(s))
+        {
+            return lead.Speak(text, s); // its own offline chain still applies
+        }
+
+        var chunks = TextChunks.Split(text).ToList();
+        if (chunks.Count == 0)
+        {
+            return true;
+        }
+
+        // would the whole read be over before the slow engine's first chunk (+ margin)?
+        if (EstimatedSeconds(chunks, s.Speed) <= slow.FirstChunkLatencySeconds + 5)
+        {
+            return lead.Speak(text, s);
+        }
+
+        int take = LeadCount(chunks, slow.FirstChunkLatencySeconds, s.Speed);
+
+        // fire the first synths NOW — they land while the lead is still playing
+        object? warm = slow.Prewarm(chunks, take, 2, s);
+        int played = lead.SpeakLead(chunks, take, s);
+        if (played < 0)
+        {
+            // lead is down (offline?): nothing was heard — run the primary's own chain
+            return slow.Speak(text, s);
+        }
+
+        if (slow.SpeakFrom(chunks, take, s, warm))
+        {
+            return true;
+        }
+
+        // primary died after the lead: the opener demonstrably works — finish with it
+        var rest = chunks.Skip(take).ToList();
+        SpeakStatus.Alert("primary voice failed — finishing with the opener");
+        return rest.Count == 0 || lead.SpeakLead(rest, rest.Count, s) >= 0;
+    }
+
+    private static ILeadInEngine? FindLead(ISpeechEngine primary) =>
+        Leads.FirstOrDefault(l => !ReferenceEquals(l, primary));
+
+    // ~15 chars/sec is a comfortable English TTS pace; playback speed scales it.
+    private static double EstimatedSeconds(IList<string> chunks, double speed) =>
+        chunks.Sum(c => c.Length) / (15.0 * Math.Clamp(speed, 0.5, 3.0));
+
+    // enough opening chunks that the lead probably still plays when the primary's first
+    // chunk lands (latency + margin) — but always leave the primary at least one chunk,
+    // else there is no handoff and the lead may as well read everything
+    private static int LeadCount(IList<string> chunks, double latencySec, double speed)
+    {
+        double perSec = 15.0 * Math.Clamp(speed, 0.5, 3.0);
+        double need = latencySec + 1.5;
+        double t = 0;
+        int n = 0;
+        foreach (string c in chunks)
+        {
+            t += c.Length / perSec;
+            n++;
+            if (t >= need)
+            {
+                break;
+            }
+        }
+
+        return Math.Min(n, Math.Max(1, chunks.Count - 1));
+    }
+}
+
 // Free Google Translate voice: one MP3 per sentence chunk, played by ffplay. Needs internet.
-public sealed class GoogleEngine : ISpeechEngine
+// Sub-second first chunk makes it the hybrid's opener (ILeadInEngine).
+public sealed class GoogleEngine : ISpeechEngine, ILeadInEngine
 {
     private const int SampleRate = 24000; // translate_tts always returns 24 kHz MP3
 
@@ -22,15 +137,26 @@ public sealed class GoogleEngine : ISpeechEngine
             return true;
         }
 
+        return SpeakLead(chunks, chunks.Count, s) >= 0;
+    }
+
+    public int SpeakLead(IList<string> chunks, int take, Settings s)
+    {
+        bool opening = take < chunks.Count; // hybrid lead: opener for the next engine, not the whole read
+        int total = take;
+
         using var http = new HttpClient();
         http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0");
         http.Timeout = TimeSpan.FromSeconds(10);
 
-        int total = chunks.Count;
-        SpeakStatus.Set("fetch", total == 1 ? "Google · fetching…" : $"Google · fetching 1/{total}…", 6_000);
+        string Label(int i) => opening
+            ? $"Google · opening {i + 1}/{total}…"
+            : total == 1 ? "Google · fetching…" : $"Google · fetching {i + 1}/{total}…";
+
+        SpeakStatus.Set("fetch", Label(0), 6_000);
 
         Task<byte[]>? next = Fetch(http, chunks[0], s.GoogleLang);
-        for (int i = 0; i < chunks.Count; i++)
+        for (int i = 0; i < take; i++)
         {
             byte[] mp3;
             try
@@ -43,15 +169,16 @@ public sealed class GoogleEngine : ISpeechEngine
                 if (i == 0)
                 {
                     SpeakStatus.Alert("Google voice unreachable");
-                    return false; // nothing spoken yet: the caller hands the whole text to spd
+                    return -1; // nothing spoken yet: the caller picks up the whole text
                 }
 
                 SpeakStatus.Alert($"Google failed at {i + 1}/{total} — finishing offline");
-                new SpdEngine().Speak(string.Join(" ", chunks.Skip(i)), s);
-                return true;
+                new SpdEngine().Speak(string.Join(" ", chunks.Skip(i).Take(total - i)), s);
+                return i;
             }
 
-            next = i + 1 < chunks.Count ? Fetch(http, chunks[i + 1], s.GoogleLang) : null; // prefetch while this plays
+            // prefetch while this plays — but never past the lead range
+            next = i + 1 < total ? Fetch(http, chunks[i + 1], s.GoogleLang) : null;
 
             string f = Path.Combine(Path.GetTempPath(), $"readaloud-{i}.mp3");
             File.WriteAllBytes(f, mp3);
@@ -61,7 +188,7 @@ public sealed class GoogleEngine : ISpeechEngine
             Settings live = Settings.Load();
             string filter = Filter(live.Speed, live.Pitch);
             SpeakStatus.Set("play",
-                total == 1 ? "Google · playing" : $"Google · playing {i + 1}/{total}",
+                opening ? $"Google · opening {i + 1}/{total}" : total == 1 ? "Google · playing" : $"Google · playing {i + 1}/{total}",
                 10_000);
             string[] play = ["-nodisp", "-autoexit", "-loglevel", "quiet", f];
             Sh.Run("ffplay", filter.Length == 0 ? play : ["-af", filter, .. play]);
@@ -69,7 +196,7 @@ public sealed class GoogleEngine : ISpeechEngine
         }
 
         SpeakStatus.Clear();
-        return true;
+        return total;
     }
 
     // ffplay -af chain; empty string = play the file untouched.
@@ -164,6 +291,189 @@ public sealed class GoogleEngine : ISpeechEngine
     private static Task<byte[]> Fetch(HttpClient http, string chunk, string lang) =>
         http.GetByteArrayAsync("https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob"
                                + $"&tl={lang}&q={Uri.EscapeDataString(chunk)}");
+}
+
+// Xiaomi MiMo voice (api.xiaomimimo.com, free for now): OpenAI-style chat endpoint that
+// returns base64 MP3 in choices[0].message.audio.data. The text to speak goes in an
+// assistant message, a delivery hint in a user message. Needs internet + an API key —
+// MIMO_API_KEY env, or MimoApiKey in settings.json (autostart/shortcut launches never
+// see a shell env, so the settings fallback is what makes it work from the tray).
+// Slow to first chunk (~3-5s), so it's an ISlowStartEngine: Hybrid opens long reads
+// with Google while MiMo synthesizes ahead.
+public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
+{
+    private const string Endpoint = "https://api.xiaomimimo.com/v1/chat/completions";
+    private const string Model = "mimo-v2.5-tts";
+    private const string DefaultStyle = "Read aloud clearly, at a natural steady pace.";
+
+    // one shared client — the hybrid fires two synths in parallel while the lead plays,
+    // and socket reuse shaves latency off every chunk
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
+
+    public static string ApiKey(Settings s) =>
+        (Environment.GetEnvironmentVariable("MIMO_API_KEY") ?? "").Trim() is { Length: > 0 } env
+            ? env
+            : (s.MimoApiKey ?? "").Trim();
+
+    public static bool HasKey(Settings s) => ApiKey(s).Length > 0;
+
+    public bool Speak(string text, Settings s)
+    {
+        var chunks = TextChunks.Split(text).ToList();
+        return chunks.Count == 0 || PlayFrom(chunks, 0, s, null);
+    }
+
+    // ---- hybrid plumbing (see Hybrid) ----
+
+    public double FirstChunkLatencySeconds => 4.0; // measured 3-5s request → first audio
+
+    public bool IsUsable(Settings s) => HasKey(s);
+
+    public object? Prewarm(IList<string> chunks, int start, int count, Settings s)
+    {
+        if (!HasKey(s))
+        {
+            return null;
+        }
+
+        string key = ApiKey(s);
+        string style = Style(s);
+        var tasks = new Task<byte[]>?[count];
+        for (int i = 0; i < count && start + i < chunks.Count; i++)
+        {
+            tasks[i] = Fetch(chunks[start + i], style, key);
+        }
+
+        return tasks;
+    }
+
+    public bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
+        PlayFrom(chunks, start, s, warm as Task<byte[]>?[]);
+
+    private static string Style(Settings s) =>
+        string.IsNullOrWhiteSpace(s.MimoStyle) ? DefaultStyle : s.MimoStyle.Trim();
+
+    private static bool PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm)
+    {
+        string key = ApiKey(s);
+        if (key.Length == 0)
+        {
+            SpeakStatus.Alert("MiMo: no API key — falling back");
+            return false; // nothing spoken: caller drops to Google/spd
+        }
+
+        int total = chunks.Count;
+        if (start >= total)
+        {
+            return true;
+        }
+
+        string style = Style(s);
+
+        // one-ahead prefetch, seeded with whatever Prewarm already has in flight
+        int warmed = warm?.Length ?? 0;
+        Task<byte[]>? next = warmed > 0 ? warm![0] : Fetch(chunks[start], style, key);
+
+        SpeakStatus.Set("fetch",
+            total - start == 1 ? "MiMo · fetching…" : $"MiMo · fetching {start + 1}/{total}…",
+            8_000);
+
+        for (int i = start; i < total; i++)
+        {
+            byte[] mp3;
+            try
+            {
+                mp3 = next!.GetAwaiter().GetResult();
+            }
+            catch (Exception e)
+            {
+                Console.Error.WriteLine("mimo: " + e.Message);
+                // same contract as Google: NEVER drop the rest — offline voice finishes it
+                if (i == start)
+                {
+                    SpeakStatus.Alert("MiMo unreachable");
+                    return false;
+                }
+
+                SpeakStatus.Alert($"MiMo failed at {i + 1}/{total} — finishing offline");
+                new SpdEngine().Speak(string.Join(" ", chunks.Skip(i)), s);
+                return true;
+            }
+
+            int n = i + 1;
+            int warmAt = n - start; // prewarmed slots first, then live prefetch takes over
+            next = n < total
+                ? (warm != null && warmAt < warmed ? warm[warmAt] : Fetch(chunks[n], style, key))
+                : null;
+
+            string f = Path.Combine(Path.GetTempPath(), $"readaloud-mimo-{Environment.ProcessId}-{i}.mp3");
+            File.WriteAllBytes(f, mp3);
+
+            // re-read speed/pitch per chunk so a tray click lands at the NEXT sentence
+            Settings live = Settings.Load();
+            string filter = GoogleEngine.Filter(live.Speed, live.Pitch); // MiMo is also 24 kHz
+            SpeakStatus.Set("play",
+                total == 1 ? "MiMo · playing" : $"MiMo · playing {i + 1}/{total}",
+                10_000);
+            string[] play = ["-nodisp", "-autoexit", "-loglevel", "quiet", f];
+            Sh.Run("ffplay", filter.Length == 0 ? play : ["-af", filter, .. play]);
+            try { File.Delete(f); } catch (Exception) { }
+        }
+
+        SpeakStatus.Clear();
+        return true;
+    }
+
+    private static Task<byte[]> Fetch(string chunk, string style, string key)
+    {
+        string body = JsonSerializer.Serialize(new
+        {
+            model = Model,
+            messages = new object[]
+            {
+                new { role = "assistant", content = chunk }, // what MiMo reads
+                new { role = "user", content = style },      // how it reads it
+            },
+            audio = new { format = "mp3" },
+        });
+
+        return Task.Run(async () =>
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, Endpoint);
+            req.Headers.Authorization =
+                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+            req.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+            using var resp = await Http.SendAsync(req);
+            string json = await resp.Content.ReadAsStringAsync();
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("error", out var err))
+                {
+                    string msg = err.TryGetProperty("message", out var m)
+                        ? m.GetString() ?? "unknown error"
+                        : "unknown error";
+                    throw new HttpRequestException($"MiMo API (HTTP {(int)resp.StatusCode}): {msg}");
+                }
+
+                string b64 = doc.RootElement.GetProperty("choices")[0]
+                    .GetProperty("message").GetProperty("audio").GetProperty("data")
+                    .GetString() ?? throw new HttpRequestException("MiMo response had no audio data");
+                return Convert.FromBase64String(b64);
+            }
+            catch (JsonException)
+            {
+                throw new HttpRequestException(
+                    $"MiMo returned non-JSON (HTTP {(int)resp.StatusCode}): {Preview(json)}");
+            }
+        });
+    }
+
+    private static string Preview(string s)
+    {
+        s = s.Replace('\n', ' ').Trim();
+        return s.Length <= 120 ? s : s[..117] + "…";
+    }
 }
 
 // Local neural voice: Inflect-Micro-v2 via its official ONNX package

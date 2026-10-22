@@ -47,6 +47,7 @@ static class Tray
 
                 return cfg.Engine switch
                 {
+                    "mimo" => "○ " + (MimoEngine.HasKey(cfg) ? "MiMo voice (online)" : "MiMo voice — no API key!"),
                     "inflect" => "○ " + InflectEngine.StatusLine(),
                     "spd" => "○ Offline voice",
                     _ => "○ Google voice (online)",
@@ -55,8 +56,9 @@ static class Tray
             new(3, 0, "Speed"),
             new(8, 0, "Pitch"),
             new(4, 0, "Engine"),
-            new(41, 4, "Google voice", "radio", () => cfg.Engine == "google", () => Edit(s => s.Engine = "google")),
-            new(42, 4, "Inflect voice", "radio", () => cfg.Engine == "inflect", () => Edit(s =>
+            new(41, 4, "MiMo voice", "radio", () => cfg.Engine == "mimo", () => Edit(s => s.Engine = "mimo")),
+            new(42, 4, "Google voice", "radio", () => cfg.Engine == "google", () => Edit(s => s.Engine = "google")),
+            new(43, 4, "Inflect voice", "radio", () => cfg.Engine == "inflect", () => Edit(s =>
             {
                 s.Engine = "inflect";
                 // first pick: pull model + warm the worker in the background
@@ -69,7 +71,14 @@ static class Tray
                     }
                 });
             })),
-            new(43, 4, "Offline voice", "radio", () => cfg.Engine == "spd", () => Edit(s => s.Engine = "spd")),
+            new(44, 4, "Offline voice", "radio", () => cfg.Engine == "spd", () => Edit(s => s.Engine = "spd")),
+            new(45, 4, "Set MiMo API key…", Click: () =>
+            {
+                if (Environment.ProcessPath is string bin)
+                {
+                    StartInTerminal(bin, "--set-mimo-key");
+                }
+            }),
             new(9, 0, "Inflect"),
             new(91, 9, "Install / update", Click: () => _ = Task.Run(() =>
             {
@@ -602,6 +611,70 @@ static class Tray
         catch (Exception e)
         {
             Console.Error.WriteLine($"{cmd} failed: {e.Message}");
+        }
+    }
+
+    // Run a console mode (e.g. --set-mimo-key) where the user can see and type into it.
+    // First installed terminal wins; each has its own "run command" syntax.
+    static void StartInTerminal(string cmd, string arg)
+    {
+        (string Term, string[] Pre)[] terminals =
+        [
+            ("kitty", ["--hold"]),        // --hold keeps the window up if the prompt exits early
+            ("ghostty", ["-e"]),
+            ("alacritty", ["-e"]),
+            ("foot", []),
+            ("gnome-terminal", ["--"]),
+            ("konsole", ["-e"]),
+            ("xterm", ["-e"]),
+        ];
+
+        foreach (var (term, pre) in terminals)
+        {
+            if (!HasCmd(term))
+            {
+                continue;
+            }
+
+            try
+            {
+                var psi = new ProcessStartInfo(term);
+                foreach (string p in pre)
+                {
+                    psi.ArgumentList.Add(p);
+                }
+
+                psi.ArgumentList.Add(cmd);
+                psi.ArgumentList.Add(arg);
+                Process.Start(psi);
+                return;
+            }
+            catch (Exception e)
+            {
+                Console.Error.WriteLine($"{term} failed: {e.Message}");
+            }
+        }
+
+        Console.Error.WriteLine($"no terminal found — run manually: {cmd} {arg}");
+    }
+
+    static bool HasCmd(string cmd)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("bash", $"-lc \"command -v {cmd}\"")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var p = Process.Start(psi)!;
+            string o = p.StandardOutput.ReadToEnd();
+            p.WaitForExit();
+            return p.ExitCode == 0 && o.Trim().Length > 0;
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 
