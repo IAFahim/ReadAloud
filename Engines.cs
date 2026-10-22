@@ -74,7 +74,7 @@ internal static class Hybrid
         int take = LeadCount(chunks, slow.FirstChunkLatencySeconds, s.Speed);
 
         // fire the first synths NOW — they land while the lead is still playing
-        object? warm = slow.Prewarm(chunks, take, 2, s);
+        object? warm = slow.Prewarm(chunks, take, 3, s);
         int played = lead.SpeakLead(chunks, take, s);
         if (played < 0)
         {
@@ -320,7 +320,7 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
     public bool Speak(string text, Settings s)
     {
         var chunks = TextChunks.Split(text).ToList();
-        return chunks.Count == 0 || PlayFrom(chunks, 0, s, null);
+        return chunks.Count == 0 || PlayFrom(chunks, 0, s, null, FirstChunkLatencySeconds);
     }
 
     // ---- hybrid plumbing (see Hybrid) ----
@@ -348,12 +348,26 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
     }
 
     public bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
-        PlayFrom(chunks, start, s, warm as Task<byte[]>?[]);
+        PlayFrom(chunks, start, s, warm as Task<byte[]>?[], FirstChunkLatencySeconds);
+
+    // fetches to keep in flight so synthesis throughput beats playback: at speed v a
+    // chunk plays ~len/(15·v) seconds but takes FirstChunkLatencySeconds to synth.
+    // depth 3 means a chunk lands every ~latency/3 — headroom at any speed. Capped at 4
+    // to stay polite to the free endpoint (100 req/min).
+    private static int WindowChunks(IList<string> chunks, int start, double speed, double latencySec)
+    {
+        double perSec = 15.0 * Math.Clamp(speed, 0.5, 3.0);
+        int remaining = chunks.Count - start;
+        double playSec = remaining > 0
+            ? chunks.Skip(start).Sum(c => c.Length) / remaining / perSec
+            : 1.0;
+        return Math.Clamp((int)Math.Ceiling(latencySec / Math.Max(playSec, 0.5)) + 1, 2, 4);
+    }
 
     private static string Style(Settings s) =>
         string.IsNullOrWhiteSpace(s.MimoStyle) ? DefaultStyle : s.MimoStyle.Trim();
 
-    private static bool PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm)
+    private static bool PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm, double latencySec)
     {
         string key = ApiKey(s);
         if (key.Length == 0)
@@ -370,9 +384,35 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
 
         string style = Style(s);
 
-        // one-ahead prefetch, seeded with whatever Prewarm already has in flight
-        int warmed = warm?.Length ?? 0;
-        Task<byte[]>? next = warmed > 0 ? warm![0] : Fetch(chunks[start], style, key);
+        // Playback consumes a chunk every ~len/(15·speed) seconds while synthesis needs
+        // FirstChunkLatencySeconds per chunk — at 2.5x a chunk plays in ~3.7s but takes
+        // ~4s to synth, so one-ahead prefetch starves and every boundary gaps out.
+        // Keep a window of fetches in flight instead: parallel requests make the
+        // pipeline produce a chunk every latency/depth seconds, faster than playback.
+        int depth = WindowChunks(chunks, start, s.Speed, latencySec);
+        var inFlight = new Queue<Task<byte[]>>(depth + 1);
+        int nextFetch = start;
+        if (warm != null)
+        {
+            foreach (Task<byte[]>? t in warm)
+            {
+                if (t != null)
+                {
+                    inFlight.Enqueue(t);
+                    nextFetch++;
+                }
+            }
+        }
+
+        void TopUp()
+        {
+            while (inFlight.Count < depth && nextFetch < total)
+            {
+                inFlight.Enqueue(Fetch(chunks[nextFetch++], style, key));
+            }
+        }
+
+        TopUp();
 
         SpeakStatus.Set("fetch",
             total - start == 1 ? "MiMo · fetching…" : $"MiMo · fetching {start + 1}/{total}…",
@@ -383,7 +423,7 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
             byte[] mp3;
             try
             {
-                mp3 = next!.GetAwaiter().GetResult();
+                mp3 = inFlight.Dequeue().GetAwaiter().GetResult();
             }
             catch (Exception e)
             {
@@ -400,11 +440,7 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
                 return true;
             }
 
-            int n = i + 1;
-            int warmAt = n - start; // prewarmed slots first, then live prefetch takes over
-            next = n < total
-                ? (warm != null && warmAt < warmed ? warm[warmAt] : Fetch(chunks[n], style, key))
-                : null;
+            TopUp(); // refill the window while this chunk plays
 
             string f = Path.Combine(Path.GetTempPath(), $"readaloud-mimo-{Environment.ProcessId}-{i}.mp3");
             File.WriteAllBytes(f, mp3);
