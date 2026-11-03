@@ -47,6 +47,7 @@ static class Tray
 
                 return cfg.Engine switch
                 {
+                    "heygen" => "○ " + (HeygenEngine.HasKey(cfg) ? "HeyGen voice (online)" : "HeyGen voice — no API key!"),
                     "mimo" => "○ " + (MimoEngine.HasKey(cfg) ? "MiMo voice (online)" : "MiMo voice — no API key!"),
                     "inflect" => "○ " + InflectEngine.StatusLine(),
                     "spd" => "○ Offline voice",
@@ -56,6 +57,7 @@ static class Tray
             new(3, 0, "Speed"),
             new(8, 0, "Pitch"),
             new(4, 0, "Engine"),
+            new(40, 4, "HeyGen voice", "radio", () => cfg.Engine == "heygen", () => Edit(s => s.Engine = "heygen")),
             new(41, 4, "MiMo voice", "radio", () => cfg.Engine == "mimo", () => Edit(s => s.Engine = "mimo")),
             new(42, 4, "Google voice", "radio", () => cfg.Engine == "google", () => Edit(s => s.Engine = "google")),
             new(43, 4, "Inflect voice", "radio", () => cfg.Engine == "inflect", () => Edit(s =>
@@ -72,7 +74,14 @@ static class Tray
                 });
             })),
             new(44, 4, "Offline voice", "radio", () => cfg.Engine == "spd", () => Edit(s => s.Engine = "spd")),
-            new(45, 4, "Set MiMo API key…", Click: () =>
+            new(45, 4, "Set HeyGen API key…", Click: () =>
+            {
+                if (Environment.ProcessPath is string bin)
+                {
+                    StartInTerminal(bin, "--set-heygen-key");
+                }
+            }),
+            new(46, 4, "Set MiMo API key…", Click: () =>
             {
                 if (Environment.ProcessPath is string bin)
                 {

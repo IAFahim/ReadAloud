@@ -17,15 +17,17 @@ The ports compile clean and pass their logic self-checks, but were written on Li
 - Press again with a new selection: interrupts and reads the new one.
 - Press with nothing selected: stops talking.
 - Voice engines (tray → **Engine**):
-  - **MiMo** *(default)* — Xiaomi's cloud TTS ([free for now](https://api.xiaomimimo.com/v1),
-    OpenAI-compatible), ~3-5s before its first chunk, so long reads open instantly with
-    Google while MiMo synthesizes ahead, then MiMo takes over mid-read (any slow engine
-    can opt in via `ISlowStartEngine` / `ILeadInEngine` — see `Hybrid`). Short reads just
-    use Google: a 3-5s stall buys nothing on one sentence. Needs an API key once: tray →
-    **Engine → Set MiMo API key…** (or `publish/ReadAloud --set-mimo-key [key]`, or
-    `MIMO_API_KEY` env var — settings wins over env so hotkey/autostart launches work).
-    Optional delivery hint via `MimoStyle` ("calm documentary narrator"). Falls back to
-    Google if it fails.
+  - **HeyGen** *(default)* — [HeyGen Voice Turbo](https://docs.heygen.com), free through
+    Nov 30 2026, no card needed. Topped the Artificial Analysis blind TTS leaderboard.
+    Needs an API key once: tray → **Engine → Set HeyGen API key…** (or
+    `publish/ReadAloud --set-heygen-key [key]`, or `HEYGEN_API_KEY` env var — settings
+    wins over env so hotkey/autostart launches work). Voice defaults to a catalog
+    narrator; change `HeygenVoiceId` in settings.json (ids via `GET /v2/voices`). The
+    free pool is shared — when it's busy we retry once, then fall back to Google.
+  - **MiMo** — Xiaomi's cloud TTS (free for now, OpenAI-compatible), kept as a
+    one-flag switch away when HeyGen's promo ends: tray → **Engine → MiMo voice**.
+    Key via tray → **Set MiMo API key…** / `--set-mimo-key [key]` / `MIMO_API_KEY`.
+    Optional delivery hint via `MimoStyle` ("calm documentary narrator").
   - **Google** — free Translate voice (needs internet); falls back if it fails.
   - **Inflect** — local neural voice ([Inflect-Micro-v2](https://huggingface.co/owensong/Inflect-Micro-v2)),
     ~40 MB ONNX under `~/.local/share/readaloud/`. Warm worker keeps the model loaded.
@@ -45,7 +47,7 @@ A speaker icon sits in the GNOME top bar (`ReadAloud --tray`, started at login b
 - **Stop speaking** — shuts the voice up right now.
 - **Speed** — 1.0x to 3.0x, the current one is ticked.
 - **Pitch** — Lower / Natural / Higher.
-- **Engine** — MiMo (Xiaomi cloud, default) / Google / Inflect (local neural) / Offline.
+- **Engine** — HeyGen (Turbo, default) / MiMo / Google / Inflect (local neural) / Offline.
 - **Inflect** — Install / update, Warm up, Stop worker, Steady / Natural / Expressive delivery.
 - **Wiggle to read** — select text, shake the mouse left-right, it speaks (with a little pop).
   Needs one-time access: `sudo usermod -aG input $USER`, then log out and back in.

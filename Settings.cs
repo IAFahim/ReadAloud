@@ -6,9 +6,13 @@ public sealed class Settings
 {
     public double Speed { get; set; } = 2.5;  // playback tempo multiplier, 0.5 .. 3.0
     public double Pitch { get; set; } = 1.0;  // 1.0 = natural
-    public string Engine { get; set; } = "mimo";  // "mimo" | "google" | "inflect" | "spd"
+    public string Engine { get; set; } = "heygen";  // "heygen" | "mimo" | "google" | "inflect" | "spd"
     public string GoogleLang { get; set; } = "en";
     public int SpdRate { get; set; } = 0;     // -100..100, spd engine only
+    // HeyGen Voice Turbo: free through Nov 30 2026, top of the TTS blind leaderboard.
+    // Key from HEYGEN_API_KEY env or HeygenApiKey here; voice = any id from GET /v2/voices.
+    public string HeygenApiKey { get; set; } = "";
+    public string HeygenVoiceId { get; set; } = HeygenEngine.DefaultVoice;
     // MiMo (Xiaomi) cloud voice, free for now: key from MIMO_API_KEY env or MimoApiKey here.
     // MimoStyle is an optional delivery hint, e.g. "calm documentary narrator".
     public string MimoApiKey { get; set; } = "";
@@ -102,9 +106,9 @@ public sealed class Settings
             Pitch = 1.0;
         }
 
-        if (Engine is not ("mimo" or "google" or "inflect" or "spd"))
+        if (Engine is not ("heygen" or "mimo" or "google" or "inflect" or "spd"))
         {
-            Engine = "mimo";
+            Engine = "heygen";
         }
 
         if (string.IsNullOrWhiteSpace(WiggleFeel))

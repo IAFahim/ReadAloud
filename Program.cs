@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 //                            finds the transcript, speaks Claude's last reply
 //   ReadAloud --print-filter [speed [pitch]]   dev check: print the ffplay -af chain
 //   ReadAloud --install-inflect                download Inflect model + python env
+//   ReadAloud --set-heygen-key [key]           save the HeyGen API key into settings.json
 //   ReadAloud --set-mimo-key [key]             save the MiMo API key into settings.json
 //   ReadAloud --engine-check                   which voices are ready right now
 //   select nothing + run = stop talking
@@ -47,14 +48,16 @@ if (args.Contains("--install-inflect"))
     Environment.Exit(ok ? 0 : 1);
 }
 
-if (args.Contains("--set-mimo-key"))
+if (args.Contains("--set-mimo-key") || args.Contains("--set-heygen-key"))
 {
-    // tray → Engine → "Set MiMo API key…" opens this in a terminal; scripts can pass the key as an arg
-    int at = Array.IndexOf(args, "--set-mimo-key");
+    // tray → Engine → "Set … API key…" opens this in a terminal; scripts can pass the key as an arg
+    bool heygen = args.Contains("--set-heygen-key");
+    string flag = heygen ? "--set-heygen-key" : "--set-mimo-key";
+    int at = Array.IndexOf(args, flag);
     string? key = at + 1 < args.Length && !args[at + 1].StartsWith("--") ? args[at + 1].Trim() : null;
     if (string.IsNullOrWhiteSpace(key))
     {
-        Console.Write($"MiMo API key (saved plain-text to {Settings.FilePath}): ");
+        Console.Write($"{(heygen ? "HeyGen" : "MiMo")} API key (saved plain-text to {Settings.FilePath}): ");
         key = Console.ReadLine()?.Trim();
     }
 
@@ -65,9 +68,17 @@ if (args.Contains("--set-mimo-key"))
     }
 
     Settings keySettings = Settings.Load();
-    keySettings.MimoApiKey = key;
+    if (heygen)
+    {
+        keySettings.HeygenApiKey = key;
+    }
+    else
+    {
+        keySettings.MimoApiKey = key;
+    }
+
     keySettings.Save();
-    Console.WriteLine("MiMo key saved. Press Enter to close…");
+    Console.WriteLine($"{(heygen ? "HeyGen" : "MiMo")} key saved. Press Enter to close…");
     Console.ReadLine();
     return;
 }
@@ -75,6 +86,9 @@ if (args.Contains("--set-mimo-key"))
 if (args.Contains("--engine-check"))
 {
     Settings check = Settings.Load();
+    Console.WriteLine("heygen:  " + (HeygenEngine.HasKey(check)
+        ? "online — free turbo through Nov 30, key ok"
+        : "no API key (HEYGEN_API_KEY env or HeygenApiKey in settings.json)"));
     Console.WriteLine("mimo:    " + (MimoEngine.HasKey(check)
         ? "online — free beta TTS, key ok"
         : "no API key (MIMO_API_KEY env or MimoApiKey in settings.json)"));
@@ -158,6 +172,7 @@ File.WriteAllText(PidFile(), $"{Environment.ProcessId} {(isHook ? "hook" : "manu
 
 ISpeechEngine engine = settings.Engine switch
 {
+    "heygen" => new HeygenEngine(),
     "inflect" => new InflectEngine(),
     "mimo" => new MimoEngine(),
     "spd" => new SpdEngine(),

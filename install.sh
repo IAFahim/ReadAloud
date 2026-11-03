@@ -95,9 +95,11 @@ import json, sys
 s = {
   "Speed": 2.5,
   "Pitch": 1.0,
-  "Engine": "mimo",
+  "Engine": "heygen",
   "GoogleLang": "en",
   "SpdRate": 0,
+  "HeygenApiKey": "",
+  "HeygenVoiceId": "",
   "MimoApiKey": "",
   "MimoStyle": "",
   "InflectSeed": 7,

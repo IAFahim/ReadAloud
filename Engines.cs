@@ -96,6 +96,20 @@ internal static class Hybrid
     private static ILeadInEngine? FindLead(ISpeechEngine primary) =>
         Leads.FirstOrDefault(l => !ReferenceEquals(l, primary));
 
+    // fetches to keep in flight so synthesis throughput beats playback: at speed v a
+    // chunk plays ~len/(15·v) seconds but takes latencySec to synth. depth 3 means a
+    // chunk lands every ~latencySec/3 — headroom at any speed. Capped at 4 to stay
+    // polite to free endpoints (100 req/min).
+    internal static int WindowDepth(IList<string> chunks, int start, double speed, double latencySec)
+    {
+        double perSec = 15.0 * Math.Clamp(speed, 0.5, 3.0);
+        int remaining = chunks.Count - start;
+        double playSec = remaining > 0
+            ? chunks.Skip(start).Sum(c => c.Length) / remaining / perSec
+            : 1.0;
+        return Math.Clamp((int)Math.Ceiling(latencySec / Math.Max(playSec, 0.5)) + 1, 2, 4);
+    }
+
     // ~15 chars/sec is a comfortable English TTS pace; playback speed scales it.
     private static double EstimatedSeconds(IList<string> chunks, double speed) =>
         chunks.Sum(c => c.Length) / (15.0 * Math.Clamp(speed, 0.5, 3.0));
@@ -203,19 +217,20 @@ public sealed class GoogleEngine : ISpeechEngine, ILeadInEngine
     // atempo only accepts 0.5..2.0 per stage, so anything bigger is a chain of stages.
     // Pitch shifts by resampling (asetrate), which drags tempo along with it, so the tempo
     // chain divides that back out: net tempo = speed, net pitch = pitch.
-    public static string Filter(double speed, double pitch)
+    // sampleRate must match the file — asetrate on the wrong rate detunes the read.
+    public static string Filter(double speed, double pitch, int sampleRate = SampleRate)
     {
         bool shift = Math.Abs(pitch - 1.0) > 0.001;
         var parts = new List<string>();
         if (shift)
         {
-            parts.Add($"asetrate={(int)Math.Round(SampleRate * pitch)}");
+            parts.Add($"asetrate={(int)Math.Round(sampleRate * pitch)}");
         }
 
         parts.AddRange(Atempo(shift ? speed / pitch : speed));
         if (shift)
         {
-            parts.Add($"aresample={SampleRate}");
+            parts.Add($"aresample={sampleRate}");
         }
 
         return string.Join(",", parts);
@@ -293,6 +308,211 @@ public sealed class GoogleEngine : ISpeechEngine, ILeadInEngine
                                + $"&tl={lang}&q={Uri.EscapeDataString(chunk)}");
 }
 
+// HeyGen Voice Turbo (api.heygen.com, free through Nov 30 2026): REST TTS that returns
+// a URL to a finished 44.1 kHz WAV (~2s to first audio). Ranks #1 on the Artificial
+// Analysis blind TTS leaderboard, so it's the default engine. Body: model + voice_id +
+// text (5000 char cap — we chunk smaller so playback stays progressive). Key from
+// HEYGEN_API_KEY env or HeygenApiKey in settings.json; voice from HeygenVoiceId (any
+// id from GET /v2/voices, e.g. the narrator used here). The free pool is shared: when
+// it's full the API 429s — we retry once, then the usual Google/spd chain takes over.
+public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
+{
+    private const string Endpoint = "https://api.heygen.com/v3/models/audio/tts";
+    private const string Model = "heygen-voice-1-turbo-free";
+    public const int SampleRate = 44100; // output WAV rate — the pitch filter must match
+    private const int ChunkMax = 300;    // API allows 5000; smaller = smoother speed changes
+
+    // "Lewis - Imaginative & Expressive", English male narrator from the catalog
+    public const string DefaultVoice = "80b17a1be1594e578b92c0ddf4a37fc8";
+
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
+
+    public static string ApiKey(Settings s) =>
+        (Environment.GetEnvironmentVariable("HEYGEN_API_KEY") ?? "").Trim() is { Length: > 0 } env
+            ? env
+            : (s.HeygenApiKey ?? "").Trim();
+
+    public static bool HasKey(Settings s) => ApiKey(s).Length > 0;
+
+    public bool Speak(string text, Settings s)
+    {
+        var chunks = TextChunks.Split(text, ChunkMax).ToList();
+        return chunks.Count == 0 || PlayFrom(chunks, 0, s, null, FirstChunkLatencySeconds);
+    }
+
+    // ---- hybrid plumbing (see Hybrid) ----
+
+    public double FirstChunkLatencySeconds => 2.2; // ~1.9s synth + URL download, measured
+
+    public bool IsUsable(Settings s) => HasKey(s);
+
+    public object? Prewarm(IList<string> chunks, int start, int count, Settings s)
+    {
+        if (!HasKey(s))
+        {
+            return null;
+        }
+
+        string key = ApiKey(s);
+        string voice = VoiceId(s);
+        var tasks = new Task<byte[]>?[count];
+        for (int i = 0; i < count && start + i < chunks.Count; i++)
+        {
+            tasks[i] = Fetch(chunks[start + i], key, voice);
+        }
+
+        return tasks;
+    }
+
+    public bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
+        PlayFrom(chunks, start, s, warm as Task<byte[]>?[], FirstChunkLatencySeconds);
+
+    private static string VoiceId(Settings s) =>
+        string.IsNullOrWhiteSpace(s.HeygenVoiceId) ? DefaultVoice : s.HeygenVoiceId.Trim();
+
+    private static bool PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm, double latencySec)
+    {
+        string key = ApiKey(s);
+        if (key.Length == 0)
+        {
+            SpeakStatus.Alert("HeyGen: no API key — falling back");
+            return false; // nothing spoken: caller drops to Google/spd
+        }
+
+        int total = chunks.Count;
+        if (start >= total)
+        {
+            return true;
+        }
+
+        string voice = VoiceId(s);
+
+        // sliding window of fetches in flight — same starvation math as MiMo (see Hybrid)
+        int depth = Hybrid.WindowDepth(chunks, start, s.Speed, latencySec);
+        var inFlight = new Queue<Task<byte[]>>(depth + 1);
+        int nextFetch = start;
+        if (warm != null)
+        {
+            foreach (Task<byte[]>? t in warm)
+            {
+                if (t != null)
+                {
+                    inFlight.Enqueue(t);
+                    nextFetch++;
+                }
+            }
+        }
+
+        void TopUp()
+        {
+            while (inFlight.Count < depth && nextFetch < total)
+            {
+                inFlight.Enqueue(Fetch(chunks[nextFetch++], key, voice));
+            }
+        }
+
+        TopUp();
+
+        SpeakStatus.Set("fetch",
+            total - start == 1 ? "HeyGen · fetching…" : $"HeyGen · fetching {start + 1}/{total}…",
+            8_000);
+
+        for (int i = start; i < total; i++)
+        {
+            byte[] wav;
+            try
+            {
+                wav = inFlight.Dequeue().GetAwaiter().GetResult();
+            }
+            catch (Exception e)
+            {
+                Console.Error.WriteLine("heygen: " + e.Message);
+                // same contract as Google: NEVER drop the rest — offline voice finishes it
+                if (i == start)
+                {
+                    SpeakStatus.Alert("HeyGen unavailable (free pool may be busy)");
+                    return false;
+                }
+
+                SpeakStatus.Alert($"HeyGen failed at {i + 1}/{total} — finishing offline");
+                new SpdEngine().Speak(string.Join(" ", chunks.Skip(i)), s);
+                return true;
+            }
+
+            TopUp(); // refill the window while this chunk plays
+
+            string f = Path.Combine(Path.GetTempPath(), $"readaloud-heygen-{Environment.ProcessId}-{i}.wav");
+            File.WriteAllBytes(f, wav);
+
+            // re-read speed/pitch per chunk so a tray click lands at the NEXT sentence
+            Settings live = Settings.Load();
+            string filter = GoogleEngine.Filter(live.Speed, live.Pitch, SampleRate);
+            SpeakStatus.Set("play",
+                total == 1 ? "HeyGen · playing" : $"HeyGen · playing {i + 1}/{total}",
+                10_000);
+            string[] play = ["-nodisp", "-autoexit", "-loglevel", "quiet", f];
+            Sh.Run("ffplay", filter.Length == 0 ? play : ["-af", filter, .. play]);
+            try { File.Delete(f); } catch (Exception) { }
+        }
+
+        SpeakStatus.Clear();
+        return true;
+    }
+
+    // POST the text, then download the returned audio URL — two round trips per chunk.
+    // Docs mark 429 (shared free pool full) and 502 as retryable, so try twice.
+    private static Task<byte[]> Fetch(string chunk, string key, string voice)
+    {
+        string body = JsonSerializer.Serialize(new
+        {
+            model = Model,
+            voice_id = voice,
+            text = chunk,
+        });
+
+        return Task.Run(async () =>
+        {
+            Exception? last = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Post, Endpoint);
+                    req.Headers.Add("x-api-key", key);
+                    req.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+                    using var resp = await Http.SendAsync(req);
+                    string json = await resp.Content.ReadAsStringAsync();
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("error", out var err) && err.ValueKind != JsonValueKind.Null)
+                    {
+                        string msg = err.TryGetProperty("message", out var m)
+                            ? m.GetString() ?? "unknown error"
+                            : "unknown error";
+                        throw new HttpRequestException($"HeyGen API (HTTP {(int)resp.StatusCode}): {msg}");
+                    }
+
+                    string url = doc.RootElement.GetProperty("data").GetProperty("audio_url").GetString()
+                        ?? throw new HttpRequestException("HeyGen response had no audio_url");
+                    return await Http.GetByteArrayAsync(url);
+                }
+                catch (Exception e) when (attempt == 0)
+                {
+                    last = e;
+                    await Task.Delay(1500); // 429/502 often clear quickly
+                }
+            }
+
+            throw last!;
+        });
+    }
+
+    private static string Preview(string s)
+    {
+        s = s.Replace('\n', ' ').Trim();
+        return s.Length <= 120 ? s : s[..117] + "…";
+    }
+}
+
 // Xiaomi MiMo voice (api.xiaomimimo.com, free for now): OpenAI-style chat endpoint that
 // returns base64 MP3 in choices[0].message.audio.data. The text to speak goes in an
 // assistant message, a delivery hint in a user message. Needs internet + an API key —
@@ -350,20 +570,6 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
     public bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
         PlayFrom(chunks, start, s, warm as Task<byte[]>?[], FirstChunkLatencySeconds);
 
-    // fetches to keep in flight so synthesis throughput beats playback: at speed v a
-    // chunk plays ~len/(15·v) seconds but takes FirstChunkLatencySeconds to synth.
-    // depth 3 means a chunk lands every ~latency/3 — headroom at any speed. Capped at 4
-    // to stay polite to the free endpoint (100 req/min).
-    private static int WindowChunks(IList<string> chunks, int start, double speed, double latencySec)
-    {
-        double perSec = 15.0 * Math.Clamp(speed, 0.5, 3.0);
-        int remaining = chunks.Count - start;
-        double playSec = remaining > 0
-            ? chunks.Skip(start).Sum(c => c.Length) / remaining / perSec
-            : 1.0;
-        return Math.Clamp((int)Math.Ceiling(latencySec / Math.Max(playSec, 0.5)) + 1, 2, 4);
-    }
-
     private static string Style(Settings s) =>
         string.IsNullOrWhiteSpace(s.MimoStyle) ? DefaultStyle : s.MimoStyle.Trim();
 
@@ -389,7 +595,7 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
         // ~4s to synth, so one-ahead prefetch starves and every boundary gaps out.
         // Keep a window of fetches in flight instead: parallel requests make the
         // pipeline produce a chunk every latency/depth seconds, faster than playback.
-        int depth = WindowChunks(chunks, start, s.Speed, latencySec);
+        int depth = Hybrid.WindowDepth(chunks, start, s.Speed, latencySec);
         var inFlight = new Queue<Task<byte[]>>(depth + 1);
         int nextFetch = start;
         if (warm != null)
