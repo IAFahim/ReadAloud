@@ -10,19 +10,23 @@ public interface ISpeechEngine
     bool Speak(string text, Settings s);
 }
 
-// Engine whose first chunk takes seconds to arrive (cloud neural TTS: ~3-5s for MiMo).
-// Hybrid pairs it with an ILeadInEngine so long reads open instantly instead of dead air.
+// Engine whose first chunk takes seconds to arrive (cloud neural TTS: ~2s HeyGen,
+// ~4s MiMo). Hybrid pairs it with an ILeadInEngine so long reads open instantly
+// instead of dead air, and the cloud engines back each other up mid-read.
 public interface ISlowStartEngine : ISpeechEngine
 {
+    // stable health-file key ("heygen", "mimo")
+    string EngineId { get; }
     double FirstChunkLatencySeconds { get; }
     // false = hybrid skips straight to the lead for the whole read (no key, quota out…)
     bool IsUsable(Settings s);
     // Start synthesizing chunks[start..start+count) NOW, in parallel with the lead's
     // playback. Opaque handle — the engine decides what it stashes; null = nothing warmed.
     object? Prewarm(IList<string> chunks, int start, int count, Settings s);
-    // Speak chunks[start..], consuming a handle from Prewarm. Same contract as Speak:
-    // false = nothing spoken; failing mid-run hands the rest to the offline voice.
-    bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm);
+    // Speak chunks[start..], consuming a handle from Prewarm. Returns how many chunks
+    // actually played — a backup engine resumes at start + that. Nothing here falls
+    // back itself: cascading (and the offline last resort) is the Hybrid's job.
+    int SpeakFrom(IList<string> chunks, int start, Settings s, object? warm);
 }
 
 // Engine cheap enough to have audio playing in under a second — the hybrid's opener.
@@ -34,63 +38,187 @@ public interface ILeadInEngine : ISpeechEngine
     int SpeakLead(IList<string> chunks, int take, Settings s);
 }
 
+// Circuit breaker for the cloud voices: a promo ending, an expired key, or a busy free
+// pool makes an engine fail on every call. After 3 consecutive failed reads it sits
+// out 30 minutes (the cascade skips it entirely — no wasted prewarm latency), then
+// gets one quiet retry; failing again re-benches it. Any success clears the streak.
+// Lives in health.json so a voice that died yesterday doesn't stall today's first read.
+internal static class EngineHealth
+{
+    private sealed record Entry(int Fails, string? CoolUntil);
+
+    private static string FilePath =>
+        Path.Combine(Settings.Dir, "health.json");
+
+    private static readonly object Lock = new();
+
+    public static bool CoolingDown(string id)
+    {
+        lock (Lock)
+        {
+            Entry? e = Load().GetValueOrDefault(id);
+            return e?.CoolUntil != null
+                   && DateTime.TryParse(e.CoolUntil, CultureInfo.InvariantCulture,
+                       DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                       out var until)
+                   && until > DateTime.UtcNow;
+        }
+    }
+
+    public static void RecordFailure(string id)
+    {
+        lock (Lock)
+        {
+            var d = Load();
+            Entry e = d.GetValueOrDefault(id, new Entry(0, null));
+            int fails = e.Fails + 1;
+            string? cool = fails >= 3
+                ? DateTime.UtcNow.AddMinutes(30).ToString("o", CultureInfo.InvariantCulture)
+                : e.CoolUntil;
+            d[id] = new Entry(fails, cool);
+            Save(d);
+        }
+    }
+
+    public static void RecordSuccess(string id)
+    {
+        lock (Lock)
+        {
+            var d = Load();
+            if (d.ContainsKey(id) && d[id].Fails == 0 && d[id].CoolUntil == null)
+            {
+                return; // already clean: skip the rewrite
+            }
+
+            d[id] = new Entry(0, null);
+            Save(d);
+        }
+    }
+
+    private static Dictionary<string, Entry> Load()
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, Entry>>(File.ReadAllText(FilePath))
+                   ?? new Dictionary<string, Entry>();
+        }
+        catch (Exception)
+        {
+            return new Dictionary<string, Entry>(); // missing or corrupt: everyone healthy
+        }
+    }
+
+    private static void Save(Dictionary<string, Entry> d)
+    {
+        try
+        {
+            Directory.CreateDirectory(Settings.Dir);
+            File.WriteAllText(FilePath, JsonSerializer.Serialize(d, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch (Exception)
+        {
+            // unwritable state must never break a read
+        }
+    }
+}
+
 // The hybrid hand-off, in three parts:
 //
 //   [lead engine: opening chunks play NOW] → [primary: prewarmed chunks, ready] → [primary: streams the rest]
 //
-// Short reads (over before the slow engine would even speak) skip the primary entirely —
-// a 3-5s stall buys nothing on one sentence. If the primary dies, the lead quietly
-// becomes the whole read: the hybrid never turns a working opener into silence.
-// Any engine can join: implement ISlowStartEngine (primary) or ILeadInEngine (opener).
+// Redundant by design: the cloud engines form a cascade in preference order (chosen
+// engine first). When one dies mid-read the next picks up at the exact chunk — the
+// listener just hears the voice change — and the offline robot is always the last
+// resort. Short reads (over before the slow engine would even speak) skip the clouds
+// entirely. Any engine can join: implement ISlowStartEngine (primary) or
+// ILeadInEngine (opener), and Hybrid picks it up.
 internal static class Hybrid
 {
     private static readonly ILeadInEngine[] Leads = [new GoogleEngine()];
+
+    // cloud slow-start voices, preference order — each backs the others up
+    private static readonly ISlowStartEngine[] Clouds = [new HeygenEngine(), new MimoEngine()];
 
     public static bool UsesLeadIn(ISpeechEngine primary) =>
         primary is ISlowStartEngine && FindLead(primary) != null;
 
     public static bool Speak(ISpeechEngine primary, string text, Settings s)
     {
-        ISlowStartEngine slow = (ISlowStartEngine)primary;
         ILeadInEngine lead = FindLead(primary)!;
-
-        if (!slow.IsUsable(s))
-        {
-            return lead.Speak(text, s); // its own offline chain still applies
-        }
-
         var chunks = TextChunks.Split(text).ToList();
         if (chunks.Count == 0)
         {
             return true;
         }
 
-        // would the whole read be over before the slow engine's first chunk (+ margin)?
-        if (EstimatedSeconds(chunks, s.Speed) <= slow.FirstChunkLatencySeconds + 5)
+        List<ISlowStartEngine> cascade = Cascade(primary, s);
+        if (cascade.Count == 0)
+        {
+            return lead.Speak(text, s); // its own offline chain still applies
+        }
+
+        // would the whole read be over before the first engine's initial chunk (+ margin)?
+        if (EstimatedSeconds(chunks, s.Speed) <= cascade[0].FirstChunkLatencySeconds + 5)
         {
             return lead.Speak(text, s);
         }
 
-        int take = LeadCount(chunks, slow.FirstChunkLatencySeconds, s.Speed);
+        int take = LeadCount(chunks, cascade[0].FirstChunkLatencySeconds, s.Speed);
 
-        // fire the first synths NOW — they land while the lead is still playing
-        object? warm = slow.Prewarm(chunks, take, 3, s);
+        // fire the first engine's synths NOW — they land while the lead is still playing
+        object? warm = cascade[0].Prewarm(chunks, take, 3, s);
         int played = lead.SpeakLead(chunks, take, s);
-        if (played < 0)
+        int from = played < 0 ? 0 : take; // lead dead before a sound: cascade from the top
+        bool heard = played >= 0;
+
+        // one voice at a time; on failure the next starts at the same chunk
+        for (int k = 0; k < cascade.Count && from < chunks.Count; k++)
         {
-            // lead is down (offline?): nothing was heard — run the primary's own chain
-            return slow.Speak(text, s);
+            ISlowStartEngine engine = cascade[k];
+            object? w = k == 0 ? warm : engine.Prewarm(chunks, from, 2, s);
+            int spoke = engine.SpeakFrom(chunks, from, s, w);
+            heard |= spoke > 0;
+            if (spoke >= chunks.Count - from)
+            {
+                EngineHealth.RecordSuccess(engine.EngineId);
+                return true;
+            }
+
+            EngineHealth.RecordFailure(engine.EngineId);
+            from += Math.Max(spoke, 0);
         }
 
-        if (slow.SpeakFrom(chunks, take, s, warm))
+        if (from < chunks.Count)
         {
-            return true;
+            SpeakStatus.Alert(heard ? "Cloud voices failed — finishing offline" : "Cloud voices failed — reading offline");
+            new SpdEngine().Speak(string.Join(" ", chunks.Skip(from)), s);
         }
 
-        // primary died after the lead: the opener demonstrably works — finish with it
-        var rest = chunks.Skip(take).ToList();
-        SpeakStatus.Alert("primary voice failed — finishing with the opener");
-        return rest.Count == 0 || lead.SpeakLead(rest, rest.Count, s) >= 0;
+        return heard;
+    }
+
+    // chosen engine first, the other cloud voices behind it — skipping engines with no
+    // key and ones the circuit breaker has benched. If EVERYTHING is benched, try them
+    // anyway: a read beats silence.
+    private static List<ISlowStartEngine> Cascade(ISpeechEngine primary, Settings s)
+    {
+        var all = new List<ISlowStartEngine>();
+        if (primary is ISlowStartEngine p && p.IsUsable(s))
+        {
+            all.Add(p);
+        }
+
+        foreach (ISlowStartEngine c in Clouds)
+        {
+            // identity by EngineId: Program.cs hands us a fresh instance, Clouds holds another
+            if (!all.Any(e => e.EngineId == c.EngineId) && c.IsUsable(s))
+            {
+                all.Add(c);
+            }
+        }
+
+        var healthy = all.Where(e => !EngineHealth.CoolingDown(e.EngineId)).ToList();
+        return healthy.Count > 0 ? healthy : all;
     }
 
     private static ILeadInEngine? FindLead(ISpeechEngine primary) =>
@@ -322,8 +450,9 @@ public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
     public const int SampleRate = 44100; // output WAV rate — the pitch filter must match
     private const int ChunkMax = 300;    // API allows 5000; smaller = smoother speed changes
 
-    // "Lewis - Imaginative & Expressive", English male narrator from the catalog
-    public const string DefaultVoice = "80b17a1be1594e578b92c0ddf4a37fc8";
+    // "Deirdre - Gentle & Instructive", English female narrator from the catalog —
+    // female to match the Google lead-in voice so the handoff doesn't jump gender
+    public const string DefaultVoice = "84bc506c91674034aa1d32e22903f627";
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
 
@@ -334,10 +463,13 @@ public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
 
     public static bool HasKey(Settings s) => ApiKey(s).Length > 0;
 
+    public string EngineId => "heygen";
+
     public bool Speak(string text, Settings s)
     {
         var chunks = TextChunks.Split(text, ChunkMax).ToList();
-        return chunks.Count == 0 || PlayFrom(chunks, 0, s, null, FirstChunkLatencySeconds);
+        return chunks.Count == 0
+               || PlayFrom(chunks, 0, s, null, FirstChunkLatencySeconds) >= chunks.Count;
     }
 
     // ---- hybrid plumbing (see Hybrid) ----
@@ -364,31 +496,37 @@ public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
         return tasks;
     }
 
-    public bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
+    public int SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
         PlayFrom(chunks, start, s, warm as Task<byte[]>?[], FirstChunkLatencySeconds);
 
     private static string VoiceId(Settings s) =>
         string.IsNullOrWhiteSpace(s.HeygenVoiceId) ? DefaultVoice : s.HeygenVoiceId.Trim();
 
-    private static bool PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm, double latencySec)
+    // HeyGen's voices run fast; the user slows just this engine down without touching
+    // the global tempo (Google lead and MiMo keep their pace).
+    private static double EffectiveSpeed(Settings s) =>
+        Math.Clamp(s.Speed * (s.HeygenSpeedFactor > 0 ? s.HeygenSpeedFactor : 0.5), 0.5, 3.0);
+
+    private static int PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm, double latencySec)
     {
         string key = ApiKey(s);
         if (key.Length == 0)
         {
             SpeakStatus.Alert("HeyGen: no API key — falling back");
-            return false; // nothing spoken: caller drops to Google/spd
+            return 0; // nothing spoken: the cascade picks up here
         }
 
         int total = chunks.Count;
         if (start >= total)
         {
-            return true;
+            return 0;
         }
 
         string voice = VoiceId(s);
+        double speed = EffectiveSpeed(s); // starvation math must match actual playback pace
 
         // sliding window of fetches in flight — same starvation math as MiMo (see Hybrid)
-        int depth = Hybrid.WindowDepth(chunks, start, s.Speed, latencySec);
+        int depth = Hybrid.WindowDepth(chunks, start, speed, latencySec);
         var inFlight = new Queue<Task<byte[]>>(depth + 1);
         int nextFetch = start;
         if (warm != null)
@@ -427,16 +565,10 @@ public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
             catch (Exception e)
             {
                 Console.Error.WriteLine("heygen: " + e.Message);
-                // same contract as Google: NEVER drop the rest — offline voice finishes it
-                if (i == start)
-                {
-                    SpeakStatus.Alert("HeyGen unavailable (free pool may be busy)");
-                    return false;
-                }
-
-                SpeakStatus.Alert($"HeyGen failed at {i + 1}/{total} — finishing offline");
-                new SpdEngine().Speak(string.Join(" ", chunks.Skip(i)), s);
-                return true;
+                SpeakStatus.Alert(i == start
+                    ? "HeyGen unavailable (free pool may be busy)"
+                    : $"HeyGen failed at {i + 1}/{total}");
+                return i - start; // what played; the cascade takes it from here
             }
 
             TopUp(); // refill the window while this chunk plays
@@ -446,7 +578,7 @@ public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
 
             // re-read speed/pitch per chunk so a tray click lands at the NEXT sentence
             Settings live = Settings.Load();
-            string filter = GoogleEngine.Filter(live.Speed, live.Pitch, SampleRate);
+            string filter = GoogleEngine.Filter(EffectiveSpeed(live), live.Pitch, SampleRate);
             SpeakStatus.Set("play",
                 total == 1 ? "HeyGen · playing" : $"HeyGen · playing {i + 1}/{total}",
                 10_000);
@@ -456,7 +588,7 @@ public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
         }
 
         SpeakStatus.Clear();
-        return true;
+        return total - start;
     }
 
     // POST the text, then download the returned audio URL — two round trips per chunk.
@@ -526,6 +658,8 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
     private const string Model = "mimo-v2.5-tts";
     private const string DefaultStyle = "Read aloud clearly, at a natural steady pace.";
 
+    public string EngineId => "mimo";
+
     // one shared client — the hybrid fires two synths in parallel while the lead plays,
     // and socket reuse shaves latency off every chunk
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
@@ -540,7 +674,8 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
     public bool Speak(string text, Settings s)
     {
         var chunks = TextChunks.Split(text).ToList();
-        return chunks.Count == 0 || PlayFrom(chunks, 0, s, null, FirstChunkLatencySeconds);
+        return chunks.Count == 0
+               || PlayFrom(chunks, 0, s, null, FirstChunkLatencySeconds) >= chunks.Count;
     }
 
     // ---- hybrid plumbing (see Hybrid) ----
@@ -567,25 +702,25 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
         return tasks;
     }
 
-    public bool SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
+    public int SpeakFrom(IList<string> chunks, int start, Settings s, object? warm) =>
         PlayFrom(chunks, start, s, warm as Task<byte[]>?[], FirstChunkLatencySeconds);
 
     private static string Style(Settings s) =>
         string.IsNullOrWhiteSpace(s.MimoStyle) ? DefaultStyle : s.MimoStyle.Trim();
 
-    private static bool PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm, double latencySec)
+    private static int PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm, double latencySec)
     {
         string key = ApiKey(s);
         if (key.Length == 0)
         {
             SpeakStatus.Alert("MiMo: no API key — falling back");
-            return false; // nothing spoken: caller drops to Google/spd
+            return 0; // nothing spoken: the cascade picks up here
         }
 
         int total = chunks.Count;
         if (start >= total)
         {
-            return true;
+            return 0;
         }
 
         string style = Style(s);
@@ -634,16 +769,8 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
             catch (Exception e)
             {
                 Console.Error.WriteLine("mimo: " + e.Message);
-                // same contract as Google: NEVER drop the rest — offline voice finishes it
-                if (i == start)
-                {
-                    SpeakStatus.Alert("MiMo unreachable");
-                    return false;
-                }
-
-                SpeakStatus.Alert($"MiMo failed at {i + 1}/{total} — finishing offline");
-                new SpdEngine().Speak(string.Join(" ", chunks.Skip(i)), s);
-                return true;
+                SpeakStatus.Alert(i == start ? "MiMo unreachable" : $"MiMo failed at {i + 1}/{total}");
+                return i - start; // what played; the cascade takes it from here
             }
 
             TopUp(); // refill the window while this chunk plays
@@ -663,7 +790,7 @@ public sealed class MimoEngine : ISpeechEngine, ISlowStartEngine
         }
 
         SpeakStatus.Clear();
-        return true;
+        return total - start;
     }
 
     private static Task<byte[]> Fetch(string chunk, string style, string key)

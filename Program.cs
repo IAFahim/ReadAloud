@@ -87,10 +87,10 @@ if (args.Contains("--engine-check"))
 {
     Settings check = Settings.Load();
     Console.WriteLine("heygen:  " + (HeygenEngine.HasKey(check)
-        ? "online — free turbo through Nov 30, key ok"
+        ? "online — free turbo through Nov 30, key ok" + (EngineHealth.CoolingDown("heygen") ? " [cooling: recent failures]" : "")
         : "no API key (HEYGEN_API_KEY env or HeygenApiKey in settings.json)"));
     Console.WriteLine("mimo:    " + (MimoEngine.HasKey(check)
-        ? "online — free beta TTS, key ok"
+        ? "online — free beta TTS, key ok" + (EngineHealth.CoolingDown("mimo") ? " [cooling: recent failures]" : "")
         : "no API key (MIMO_API_KEY env or MimoApiKey in settings.json)"));
     Console.WriteLine("google:  online (needs internet at speak time)");
     Console.WriteLine("inflect: " + InflectEngine.StatusLine()

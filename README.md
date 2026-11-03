@@ -21,13 +21,21 @@ The ports compile clean and pass their logic self-checks, but were written on Li
     Nov 30 2026, no card needed. Topped the Artificial Analysis blind TTS leaderboard.
     Needs an API key once: tray → **Engine → Set HeyGen API key…** (or
     `publish/ReadAloud --set-heygen-key [key]`, or `HEYGEN_API_KEY` env var — settings
-    wins over env so hotkey/autostart launches work). Voice defaults to a catalog
-    narrator; change `HeygenVoiceId` in settings.json (ids via `GET /v2/voices`). The
-    free pool is shared — when it's busy we retry once, then fall back to Google.
+    wins over env so hotkey/autostart launches work). Voice defaults to Deirdre (female,
+    to match the Google opener); change `HeygenVoiceId` in settings.json (ids via
+    `GET /v2/voices`). HeyGen's voices run fast — `HeygenSpeedFactor` (default 0.5)
+    slows just this engine without touching the global tempo.
   - **MiMo** — Xiaomi's cloud TTS (free for now, OpenAI-compatible), kept as a
     one-flag switch away when HeyGen's promo ends: tray → **Engine → MiMo voice**.
     Key via tray → **Set MiMo API key…** / `--set-mimo-key [key]` / `MIMO_API_KEY`.
     Optional delivery hint via `MimoStyle` ("calm documentary narrator").
+
+  The cloud voices are redundant: HeyGen and MiMo back each other up mid-read —
+  if one dies the next starts at the exact sentence, Google and the offline robot
+  finish whatever's left. A circuit breaker (`~/.config/readaloud/health.json`)
+  benches an engine after 3 consecutive failed reads for 30 minutes (e.g. a promo
+  that ran out), so dead voices stop costing startup latency; one quiet retry per
+  cooldown, any success resets the streak. `--engine-check` shows who's benched.
   - **Google** — free Translate voice (needs internet); falls back if it fails.
   - **Inflect** — local neural voice ([Inflect-Micro-v2](https://huggingface.co/owensong/Inflect-Micro-v2)),
     ~40 MB ONNX under `~/.local/share/readaloud/`. Warm worker keeps the model loaded.
