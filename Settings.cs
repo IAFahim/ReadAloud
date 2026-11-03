@@ -11,11 +11,11 @@ public sealed class Settings
     public int SpdRate { get; set; } = 0;     // -100..100, spd engine only
     // HeyGen Voice Turbo: free through Nov 30 2026, top of the TTS blind leaderboard.
     // Key from HEYGEN_API_KEY env or HeygenApiKey here; voice = any id from GET /v2/voices.
-    // HeygenSpeedFactor slows just this engine (its voices run fast): 0.5 = half the
+    // HeygenSpeedFactor slows just this engine (its voices run fast): 0.7 = 70% of
     // global tempo. Google lead-in and MiMo are untouched.
     public string HeygenApiKey { get; set; } = "";
     public string HeygenVoiceId { get; set; } = HeygenEngine.DefaultVoice;
-    public double HeygenSpeedFactor { get; set; } = 0.5;
+    public double HeygenSpeedFactor { get; set; } = 0.7;
     // MiMo (Xiaomi) cloud voice, free for now: key from MIMO_API_KEY env or MimoApiKey here.
     // MimoStyle is an optional delivery hint, e.g. "calm documentary narrator".
     public string MimoApiKey { get; set; } = "";
@@ -116,7 +116,7 @@ public sealed class Settings
 
         if (HeygenSpeedFactor <= 0 || HeygenSpeedFactor > 2.0)
         {
-            HeygenSpeedFactor = 0.5;
+            HeygenSpeedFactor = 0.7;
         }
 
         if (string.IsNullOrWhiteSpace(WiggleFeel))

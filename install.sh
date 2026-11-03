@@ -100,7 +100,7 @@ s = {
   "SpdRate": 0,
   "HeygenApiKey": "",
   "HeygenVoiceId": "",
-  "HeygenSpeedFactor": 0.5,
+  "HeygenSpeedFactor": 0.7,
   "MimoApiKey": "",
   "MimoStyle": "",
   "InflectSeed": 7,

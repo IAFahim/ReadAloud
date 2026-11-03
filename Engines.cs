@@ -505,7 +505,7 @@ public sealed class HeygenEngine : ISpeechEngine, ISlowStartEngine
     // HeyGen's voices run fast; the user slows just this engine down without touching
     // the global tempo (Google lead and MiMo keep their pace).
     private static double EffectiveSpeed(Settings s) =>
-        Math.Clamp(s.Speed * (s.HeygenSpeedFactor > 0 ? s.HeygenSpeedFactor : 0.5), 0.5, 3.0);
+        Math.Clamp(s.Speed * (s.HeygenSpeedFactor > 0 ? s.HeygenSpeedFactor : 0.7), 0.5, 3.0);
 
     private static int PlayFrom(IList<string> chunks, int start, Settings s, Task<byte[]>?[]? warm, double latencySec)
     {

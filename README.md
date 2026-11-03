@@ -23,7 +23,7 @@ The ports compile clean and pass their logic self-checks, but were written on Li
     `publish/ReadAloud --set-heygen-key [key]`, or `HEYGEN_API_KEY` env var — settings
     wins over env so hotkey/autostart launches work). Voice defaults to Deirdre (female,
     to match the Google opener); change `HeygenVoiceId` in settings.json (ids via
-    `GET /v2/voices`). HeyGen's voices run fast — `HeygenSpeedFactor` (default 0.5)
+    `GET /v2/voices`). HeyGen's voices run fast — `HeygenSpeedFactor` (default 0.7)
     slows just this engine without touching the global tempo.
   - **MiMo** — Xiaomi's cloud TTS (free for now, OpenAI-compatible), kept as a
     one-flag switch away when HeyGen's promo ends: tray → **Engine → MiMo voice**.
