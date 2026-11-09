@@ -26,6 +26,21 @@ public sealed class Settings
     public bool MuteClaude { get; set; } = true; // Claude auto-read off by default (voices trample with multi-agent)
     public bool WiggleEnabled { get; set; } = true; // shake the mouse over a selection to read it
     public bool WigglePop { get; set; } = true;     // little pop sound when a wiggle is caught
+    // Windows-only knobs (the Linux build ignores them):
+    //   WiggleInConsole      allow reading a selection inside cmd/PowerShell/Windows Terminal.
+    //                        Windows reads the console selection through the console API and
+    //                        never presses Ctrl+C there (that would interrupt the running
+    //                        command). Off = terminals are left alone.
+    //   WiggleMinIntervalMs  hard floor between two reads, whatever the detector says.
+    //   WiggleRepeatSec      the same text is not read again within this many seconds.
+    public bool WiggleInConsole { get; set; } = true;
+    public int WiggleMinIntervalMs { get; set; } = 2000;
+    public int WiggleRepeatSec { get; set; } = 5;
+    // UseCopyKey: Windows has no PRIMARY selection, so the text normally has to be copied with
+    // Ctrl+C before it can be read. That presses a key in whatever window you are in, which some
+    // apps do not like. With this OFF, ReadAloud reads the clipboard as it is and presses
+    // NOTHING: you copy the text yourself (Ctrl+C) and then wiggle.
+    public bool UseCopyKey { get; set; } = true;
     // named feel the tray picks; ApplyWiggleFeel() fills the four knobs below
     public string WiggleFeel { get; set; } = "normal";
     public int WiggleFlips { get; set; } = 5;       // direction reversals needed; lower = more sensitive
@@ -136,6 +151,16 @@ public sealed class Settings
         if (string.IsNullOrWhiteSpace(Shortcut))
         {
             Shortcut = "<Control><Super>s";
+        }
+
+        if (WiggleMinIntervalMs < 500 || WiggleMinIntervalMs > 30_000)
+        {
+            WiggleMinIntervalMs = 2000;
+        }
+
+        if (WiggleRepeatSec < 0 || WiggleRepeatSec > 600)
+        {
+            WiggleRepeatSec = 5;
         }
 
         if (string.IsNullOrWhiteSpace(GoogleLang))

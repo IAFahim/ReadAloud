@@ -6,13 +6,24 @@ Three platforms, each the native way:
 
 - **Linux (this folder)** — the original, fully tested: Google voice + offline fallback,
   top-bar tray, wiggle-to-read.
-- **[windows/](windows/)** — built-in Windows voice, system-tray icon, Ctrl+Win+S, wiggle
-  via mouse hook. One-liner: `irm https://raw.githubusercontent.com/IAFahim/ReadAloud/master/windows/setup.ps1 | iex`
+- **[windows/](windows/)** — built-in Windows voice (or a bundled offline neural voice when the
+  machine has none), system-tray icon, Ctrl+Win+S, wiggle via mouse hook, and it reads your
+  selection in cmd / PowerShell / Windows Terminal too.
+  **Windows one-liner:**
+  ```powershell
+  irm https://raw.githubusercontent.com/IAFahim/ReadAloud/master/windows/setup.ps1 | iex
+  ```
+  It installs the .NET 10 SDK if you do not have it, clones the repo into your home folder,
+  downloads the offline voice, builds a single `ReadAloud.exe`, adds a Start Menu shortcut and a
+  Startup shortcut so it runs at every login. Safe to run again — that is how you update.
+  See **[windows/README.md](windows/README.md)** for what it does and how to install by hand.
 - **[macos/](macos/)** — built-in `say` voices, clipboard-safe Cmd+C capture.
   One-liner: `bash <(curl -fsSL https://raw.githubusercontent.com/IAFahim/ReadAloud/master/macos/setup-mac.sh)`
 
 The ports compile clean and pass their logic self-checks, but were written on Linux —
 **not yet run on real Windows/macOS**. First thing to run there: `ReadAloud --self-check`.
+On Windows, `ReadAloud.exe --self-check` is the same idea (and it is what the setup script runs
+for you).
 
 - Press again with a new selection: interrupts and reads the new one.
 - Press with nothing selected: stops talking.
