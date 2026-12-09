@@ -1,5 +1,5 @@
 # ReadAloud doctor - prints everything needed to debug a problem with ReadAloud.
-# Run it from PowerShell:  powershell -ExecutionPolicy Bypass -File C:\Users\Nibir\ReadAloud\doctor.ps1
+# Run it from the repository root in PowerShell: .\doctor.ps1
 
 $log = Join-Path $env:TEMP 'readaloud.log'
 $settings = Join-Path $HOME '.config\readaloud\settings.json'
