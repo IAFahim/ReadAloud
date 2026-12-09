@@ -67,7 +67,11 @@ jobs:
                   [IO.File]::WriteAllText((Join-Path $src 'runtime.dll'), 'fixture dependency bytes')
                   Compress-Archive -Path $src -DestinationPath $OutFile -Force
                 }
-                'offline:model' { $calls.model++; [IO.File]::WriteAllText($OutFile, 'fixture model bytes') }
+                'offline:model' {
+                  $calls.model++
+                  $bytes = if ($calls.model -eq 1) { 'Fixture model bytes' } else { 'fixture model bytes' }
+                  [IO.File]::WriteAllText($OutFile, $bytes)
+                }
                 'offline:config' {
                   $calls.config++
                   [IO.File]::WriteAllText($OutFile, 'fixture config bytes')
@@ -79,17 +83,29 @@ jobs:
             $exe = Join-Path $root 'install\piper\piper.exe'
             $model = Join-Path $root 'install\voices\model.onnx'
             $config = "$model.json"
+            $modelHash = '4aec73f34f94387203f6b7b5b6977085006ccea54136b82960dc7d0d8dada0c1'
+            $configHash = '3cdb0105e86aa6061a52370508573786d1db193caf8210132065a0551659b997'
             Install-PiperExecutable 'offline:exe' $exe
-            Install-PiperVoiceFile 'offline:model' $model
+            New-Item -ItemType Directory -Path (Split-Path -Parent $model) -Force | Out-Null
+            [IO.File]::WriteAllText($model, 'legacy model bytes!')
+            [IO.File]::WriteAllText($config, 'partial config')
+            Check ((Get-Item -LiteralPath $model).Length -eq 19 -and !(Test-PiperFile $model 19 $modelHash) -and !(Test-PiperFile $config 20 $configHash)) 'A nonempty corrupt model or partial config was accepted'
+
+            $badModel = $false
+            try { Install-PiperVoiceFile 'offline:model' $model 19 $modelHash } catch { $badModel = $true }
             $interrupted = $false
-            try { Install-PiperVoiceFile 'offline:config' $config } catch { $interrupted = $true }
-            Check ($interrupted -and !(Test-Path -LiteralPath $config) -and (Test-PiperFile $exe) -and (Test-PiperFile $model) -and (Test-PiperFile (Join-Path (Split-Path -Parent $exe) 'runtime.dll'))) 'Partial download was treated as an installation'
-            Install-PiperExecutable 'offline:exe' $exe
-            Install-PiperVoiceFile 'offline:model' $model
-            Install-PiperVoiceFile 'offline:config' $config
-            Check ((Test-PiperFile $config) -and $calls.exe -eq 1 -and $calls.model -eq 1 -and $calls.config -eq 2) 'Retry did not fetch only the missing file'
+            try { Install-PiperVoiceFile 'offline:config' $config 20 $configHash } catch { $interrupted = $true }
+            Check ($badModel -and $interrupted -and [IO.File]::ReadAllText($model) -ceq 'legacy model bytes!' -and [IO.File]::ReadAllText($config) -ceq 'partial config') 'Invalid or interrupted repair replaced the old file'
+            Check ((Test-PiperFile $exe) -and (Test-PiperFile (Join-Path (Split-Path -Parent $exe) 'runtime.dll'))) 'Piper executable or dependency was not installed'
+
+            1..2 | ForEach-Object {
+              Install-PiperExecutable 'offline:exe' $exe
+              Install-PiperVoiceFile 'offline:model' $model 19 $modelHash
+              Install-PiperVoiceFile 'offline:config' $config 20 $configHash
+            }
+            Check ((Test-PiperFile $model 19 $modelHash) -and (Test-PiperFile $config 20 $configHash) -and $calls.exe -eq 1 -and $calls.model -eq 2 -and $calls.config -eq 2) 'Repair did not replace only corrupt files or was not idempotent'
             Check (@(Get-ChildItem -LiteralPath (Join-Path $root 'install') -Recurse -Force | Where-Object { $_.Name -like '.readaloud-*' }).Count -eq 0) 'Installer left temporary downloads'
-            Write-Output 'PASS Piper partial download recovery (offline fixture)'
+            Write-Output 'PASS Piper corruption and partial download recovery (offline fixture)'
           } finally {
             Remove-Item -LiteralPath $root -Recurse -Force
           }

@@ -101,23 +101,31 @@ $PiperVoiceDir = Join-Path $PiperDir 'voices'
 $PiperModel = Join-Path $PiperVoiceDir 'en_US-amy-medium.onnx'
 $PiperConfig = "$PiperModel.json"
 $PiperUrl = 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip'
-$VoiceBase = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx'
+$VoiceBase = 'https://huggingface.co/rhasspy/piper-voices/resolve/7e394cbe8861b97c4b4bccbae60f2ce57dcd916f/en/en_US/amy/medium/en_US-amy-medium.onnx'
+$ModelLength = 63221984
+$ModelSha256 = 'cf9ccdec59f05adee47173f6fb4d89e8b0c5f30c178748d2572fe4efd1d2724c'
+$ConfigLength = 6289
+$ConfigSha256 = '27490c2197e3e7b566b051fc0b1dae21200e72b44c209731419effdbbe0789e5'
 
-function Test-PiperFile($Path) {
+function Test-PiperFile($Path, [long]$Length = 0, [string]$Sha256 = '') {
     $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    return ($null -ne $file -and -not $file.PSIsContainer -and $file.Length -gt 0)
+    if ($null -eq $file -or $file.PSIsContainer -or $file.Length -le 0) { return $false }
+    if ($Length -eq 0 -and !$Sha256) { return $true }
+    if ($file.Length -ne $Length -or !$Sha256) { return $false }
+    try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Sha256 }
+    catch { return $false }
 }
 
-function Install-PiperVoiceFile($Uri, $Path) {
-    if (Test-PiperFile $Path) { return }
+function Install-PiperVoiceFile($Uri, $Path, [long]$Length, [string]$Sha256) {
+    if (Test-PiperFile $Path $Length $Sha256) { return }
     $dir = Split-Path -Parent $Path
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $temp = Join-Path $dir ('.readaloud-download-' + [Guid]::NewGuid().ToString('N') + '.tmp')
     try {
         Invoke-WebRequest -Uri $Uri -OutFile $temp -UseBasicParsing
-        if (-not (Test-PiperFile $temp)) { throw "Empty download: $Uri" }
+        if (-not (Test-PiperFile $temp $Length $Sha256)) { throw "Piper voice download does not match the expected size and hash: $Uri" }
         Move-Item -LiteralPath $temp -Destination $Path -Force
-        if (-not (Test-PiperFile $Path)) { throw "Missing installed file: $Path" }
+        if (-not (Test-PiperFile $Path $Length $Sha256)) { throw "Installed Piper voice does not match the expected size and hash: $Path" }
     }
     finally {
         Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
@@ -154,7 +162,7 @@ function Install-PiperExecutable($Uri, $Path) {
 if ($env:READALOUD_SKIP_PIPER -eq '1') {
     Write-Host '[--]   Skipping the Piper voice (READALOUD_SKIP_PIPER=1).'
 }
-elseif ((Test-PiperFile $PiperExe) -and (Test-PiperFile $PiperModel) -and (Test-PiperFile $PiperConfig)) {
+elseif ((Test-PiperFile $PiperExe) -and (Test-PiperFile $PiperModel $ModelLength $ModelSha256) -and (Test-PiperFile $PiperConfig $ConfigLength $ConfigSha256)) {
     Write-Host '[ok]   Piper voice already downloaded.'
 }
 else {
@@ -162,15 +170,15 @@ else {
     Write-Host '[..]   Checking missing parts of the offline Piper voice ...'
     try { Install-PiperExecutable $PiperUrl $PiperExe }
     catch { Write-Host "[!!]   Piper executable unavailable: $_" -ForegroundColor Yellow }
-    try { Install-PiperVoiceFile $VoiceBase $PiperModel }
+    try { Install-PiperVoiceFile $VoiceBase $PiperModel $ModelLength $ModelSha256 }
     catch { Write-Host "[!!]   Piper model unavailable: $_" -ForegroundColor Yellow }
-    try { Install-PiperVoiceFile ($VoiceBase + '.json') $PiperConfig }
+    try { Install-PiperVoiceFile ($VoiceBase + '.json') $PiperConfig $ConfigLength $ConfigSha256 }
     catch { Write-Host "[!!]   Piper model config unavailable: $_" -ForegroundColor Yellow }
-    if ((Test-PiperFile $PiperExe) -and (Test-PiperFile $PiperModel) -and (Test-PiperFile $PiperConfig)) {
+    if ((Test-PiperFile $PiperExe) -and (Test-PiperFile $PiperModel $ModelLength $ModelSha256) -and (Test-PiperFile $PiperConfig $ConfigLength $ConfigSha256)) {
         Write-Host '[ok]   Piper voice ready (used when Windows has no SAPI voice).'
     }
     else {
-        Write-Host '[!!]   Piper voice incomplete. Re-run setup to retry missing files.' -ForegroundColor Yellow
+        Write-Host '[!!]   Piper voice incomplete. Re-run setup to retry files missing or failing verification.' -ForegroundColor Yellow
         Write-Host '       Windows voices (if any) will be used instead.' -ForegroundColor Yellow
     }
 }
