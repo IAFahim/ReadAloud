@@ -79,9 +79,9 @@ window before it can be read. The usual trick is "press Ctrl+C in the focused ap
 clipboard", and in a console that is **SIGINT** — it interrupts the command you are running and
 copies nothing. So ReadAloud does not do that in a terminal:
 
-- **cmd.exe / PowerShell in a classic console window**: the selection is read straight out of
-  the console buffer (`GetConsoleSelectionInfo` + `ReadConsoleOutputCharacter`). No key is
-  pressed, nothing can be interrupted.
+- **cmd.exe / PowerShell in a classic console window**: a single-row selection is read out of
+  the console buffer. Multiline selection is skipped because the console does not tell this
+  path whether the span is rectangular or continuous. No key is sent to a classic console.
 - **Windows Terminal**: `Ctrl+Shift+C`, which is Terminal's own copy shortcut and does not
   signal the running program.
 
@@ -112,7 +112,7 @@ To mute Claude replies without opening the menu, create an empty file at
 |---|---|
 | `ReadAloud.exe --self-check` | prints one PASS/FAIL line per logic case, exits 0 when all pass |
 | `ReadAloud.exe --say "text"` | speaks that text once and exits (good for testing the voice) |
-| `ReadAloud.exe --read` | reads the selection of the focused window once and exits |
+| `ReadAloud.exe --read` | reads the supported selection once, waits for speech, then exits |
 | `ReadAloud.exe --pop` | plays the wiggle pop sound once and exits |
 
 ## Troubleshooting

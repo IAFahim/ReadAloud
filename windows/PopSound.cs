@@ -2,7 +2,7 @@
 //
 // Upstream used SystemSounds.Asterisk, which is the Windows ERROR sound: harsh, loud and it
 // sounds like something broke. This writes a short soft blip (a 55 ms sine chirp with a fast
-// decay) to a temp WAV once and plays it through SoundPlayer, non-blocking.
+// decay) to a WAV in memory once and plays it through SoundPlayer, non-blocking.
 //
 // Wrapped in #if READALOUD_WINDOWS: the repo-root ReadAloud.csproj globs **/*.cs.
 #if READALOUD_WINDOWS
@@ -12,7 +12,6 @@ using System.Media;
 internal static class PopSound
 {
     private static readonly object Gate = new();
-    private static string? cachedPath;
     private static SoundPlayer? player;
 
     /// <summary>Plays the pop. Never blocks, never throws.</summary>
@@ -22,7 +21,7 @@ internal static class PopSound
         {
             lock (Gate)
             {
-                player ??= new SoundPlayer(Path());
+                player ??= new SoundPlayer(CreateWave());
                 player.Play(); // async: the caller (the mouse hook) must not wait
             }
         }
@@ -32,22 +31,9 @@ internal static class PopSound
         }
     }
 
-    private static string Path()
-    {
-        if (cachedPath != null)
-        {
-            return cachedPath;
-        }
-
-        string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "readaloud-pop.wav");
-        Write(path);
-        cachedPath = path;
-        return path;
-    }
-
     // 16-bit mono PCM WAV: a 660 Hz -> 1000 Hz chirp with an exponential decay, so it reads as
     // a soft "tick" instead of a beep.
-    private static void Write(string path)
+    internal static MemoryStream CreateWave()
     {
         const int rate = 44100;
         const double seconds = 0.055;
@@ -61,23 +47,29 @@ internal static class PopSound
             samples[i] = (short)(Math.Sin(2 * Math.PI * freq * t) * env * 9000);
         }
 
-        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
-        using var bw = new BinaryWriter(fs);
-        bw.Write(new byte[] { (byte)'R', (byte)'I', (byte)'F', (byte)'F' });
-        bw.Write(36);
+        var stream = new MemoryStream(44 + count * 2);
+        using var bw = new BinaryWriter(stream, System.Text.Encoding.ASCII, leaveOpen: true);
+        bw.Write("RIFF"u8);
+        bw.Write(36 + count * 2);
+        bw.Write("WAVE"u8);
+        bw.Write("fmt "u8);
+        bw.Write(16);
+        bw.Write((ushort)1);
+        bw.Write((ushort)1);
+        bw.Write(rate);
         bw.Write(rate * 2);
-        bw.Write(2);
-        bw.Write((short)16);
-        bw.Write((byte)1);
-        bw.Write(new byte[] { (byte)'f', (byte)'m', (byte)'t', (byte)' ' });
-        bw.Write(4);
-        bw.Write((short)16);
-        bw.Write(new byte[] { (byte)'d', (byte)'a', (byte)'t', (byte)'a' });
+        bw.Write((ushort)2);
+        bw.Write((ushort)16);
+        bw.Write("data"u8);
         bw.Write(count * 2);
         foreach (short s in samples)
         {
             bw.Write(s);
         }
+
+        bw.Flush();
+        stream.Position = 0;
+        return stream;
     }
 }
 

@@ -80,8 +80,8 @@ internal static class WinReadAloud
         // hotkey, without needing a key press - handy for testing).
         if (args.Contains("--read"))
         {
-            Native.AttachConsole(-1);
-            DoRead();
+            Native.FreeConsole();
+            DoRead(waitForSpeech: true);
             return 0;
         }
 
@@ -119,7 +119,7 @@ internal static class WinReadAloud
             Visible = true,
         };
 
-        hotkeyWindow = new HotkeyWindow(ReadSelection);
+        hotkeyWindow = new HotkeyWindow(() => ReadSelection(false));
         bool hotkeyOk = Native.RegisterHotKey(hotkeyWindow.Handle, HotkeyId,
             Native.MOD_CONTROL | Native.MOD_WIN | Native.MOD_NOREPEAT, Native.VK_S);
         if (!hotkeyOk)
@@ -158,6 +158,7 @@ internal static class WinReadAloud
 
             Native.UnregisterHotKey(hotkeyWindow.Handle, HotkeyId);
             tray.Visible = false; // else the dead icon lingers in the tray until you hover it
+            if (!PiperVoice.Shutdown(3000, CancelOtherSpeech)) Log("speech shutdown timed out or failed");
         }
 
         return 0;
@@ -240,7 +241,6 @@ internal static class WinReadAloud
 
     private static void Quit()
     {
-        Stop();
         Application.ExitThread(); // unwinds Application.Run, so the finally block cleans up
     }
 
@@ -276,39 +276,34 @@ internal static class WinReadAloud
         return sapiHasVoice.Value;
     }
 
-    private static void Speak(string text)
+    private static void Speak(string text, long request)
     {
-        StopHookProcess(); // a human asked for this read: nothing else gets to talk over it
-        if (text.Length == 0)
+        bool fallback = false;
+        if (!PiperVoice.IfCurrent(request, () =>
         {
-            Stop(); // nothing selected = "shut up", exactly like the Linux build
-            return;
-        }
-
-        if (!SapiHasVoice())
-        {
-            PiperVoice.Speak(text, cfg.Speed); // offline neural voice, see PiperVoice.cs
-            return;
-        }
-
-        try
-        {
-            lock (Synth)
+            StopHookProcess();
+            if (SapiHasVoice())
             {
-                Synth.SpeakAsyncCancelAll(); // a new request always wins
-                Synth.Rate = RateFor(cfg.Speed);
-                Synth.SpeakAsync(text);
+                try
+                {
+                    lock (Synth)
+                    {
+                        Synth.SpeakAsyncCancelAll();
+                        Synth.Rate = RateFor(cfg.Speed);
+                        Synth.SpeakAsync(text);
+                    }
+                    return;
+                }
+                catch (Exception) { }
             }
-        }
-        catch (Exception)
-        {
-            // SAPI fell over mid-read: fall back to Piper rather than dying
-            PiperVoice.Speak(text, cfg.Speed);
-        }
+            fallback = true;
+        })) return;
+
+        if (fallback) PiperVoice.Speak(text, cfg.Speed, request);
     }
 
     /// <summary>Speaks and waits for the audio to finish (used by --say and the Claude hook).</summary>
-    private static void SpeakBlocking(string text)
+    private static void SpeakBlocking(string text, long? request = null)
     {
         if (text.Length == 0)
         {
@@ -317,7 +312,7 @@ internal static class WinReadAloud
 
         if (!SapiHasVoice())
         {
-            PiperVoice.Speak(text, cfg.Speed);
+            PiperVoice.Speak(text, cfg.Speed, request);
             return;
         }
 
@@ -328,31 +323,30 @@ internal static class WinReadAloud
         }
         catch (Exception)
         {
-            PiperVoice.Speak(text, cfg.Speed);
+            PiperVoice.Speak(text, cfg.Speed, request);
         }
     }
 
     private static void Stop()
-    {        try
-        {
-            lock (Synth)
-            {
-                Synth.SpeakAsyncCancelAll();
-            }
-        }
-        catch (Exception)
-        {
-            // no voice installed: nothing to cancel
-        }
+    {
+        long request = PiperVoice.Reserve();
+        PiperVoice.IfCurrent(request, CancelOtherSpeech);
+    }
 
-        PiperVoice.Stop();
+    private static void CancelOtherSpeech()
+    {
+        try
+        {
+            lock (Synth) Synth.SpeakAsyncCancelAll();
+        }
+        catch (Exception) { }
         StopHookProcess();
     }
 
     // Clipboard juggling plus a wait of up to ~400ms must NOT run on the UI thread: Windows quietly
     // uninstalls a low-level mouse hook whose thread stops pumping messages (LowLevelHooksTimeout),
     // which would kill wiggle-to-read after the first use.
-    private static void ReadSelection()
+    private static void ReadSelection(bool wiggle)
     {
         // A speech failure must never take the resident app down: an unhandled exception on this
         // thread kills the whole process (tray icon, hotkey and wiggle included).
@@ -360,7 +354,7 @@ internal static class WinReadAloud
         {
             try
             {
-                DoRead();
+                DoRead(wiggle);
             }
             catch (Exception)
             {
@@ -377,11 +371,14 @@ internal static class WinReadAloud
     // like it is freezing.
     private static int readBusy;
 
-    private static long lastReadMs;
+    private static long? lastWiggleMs;
     private static string lastSpoken = "";
     private static long lastSpokenMs;
 
-    private static void DoRead()
+    private static bool TooSoon(bool wiggle, long now, long? previous, long interval) =>
+        wiggle && previous.HasValue && now - previous.Value < interval;
+
+    private static void DoRead(bool wiggle = false, bool waitForSpeech = false)
     {
         if (Interlocked.Exchange(ref readBusy, 1) == 1)
         {
@@ -389,15 +386,19 @@ internal static class WinReadAloud
         }
 
         string text;
+        long request;
         try
         {
             long now = Environment.TickCount64;
-            if (now - lastReadMs < cfg.WiggleMinIntervalMs)
+            if (TooSoon(wiggle, now, lastWiggleMs, cfg.WiggleMinIntervalMs))
             {
                 return; // too soon after the last one
             }
 
-            lastReadMs = now;
+            if (wiggle)
+            {
+                lastWiggleMs = now;
+            }
 
             IntPtr fg = Native.GetForegroundWindow();
             string cls = Native.ClassName(fg);
@@ -442,11 +443,12 @@ internal static class WinReadAloud
             text = TextUtil.Clean(got);
             if (text.Length == 0)
             {
-                Log("read produced no text");
-                return; // nothing selected: nothing to say
+                lastSpoken = "";
+                Stop();
+                return;
             }
 
-            if (text == lastSpoken && now - lastSpokenMs < cfg.WiggleRepeatSec * 1000L)
+            if (text == lastSpoken && TooSoon(wiggle, now, lastSpokenMs, cfg.WiggleRepeatSec * 1000L))
             {
                 Log("same text again, skipped");
                 return; // the same text again right away: skip it
@@ -454,6 +456,7 @@ internal static class WinReadAloud
 
             lastSpoken = text;
             lastSpokenMs = now;
+            request = PiperVoice.Reserve();
         }
         finally
         {
@@ -463,14 +466,18 @@ internal static class WinReadAloud
 
         Log($"speaking {text.Length} chars");
 
-        if (cfg.WigglePop)
+        if (wiggle && cfg.WigglePop)
         {
             // on its own thread: a sound device that is busy must never hold up the read
             var pop = new Thread(PopSound.Play) { IsBackground = true };
             pop.Start();
         }
 
-        Speak(text);
+        if (waitForSpeech)
+        {
+            if (PiperVoice.IfCurrent(request, StopHookProcess)) SpeakBlocking(text, request);
+        }
+        else Speak(text, request);
     }
 
     // ---- selection capture ----
@@ -687,7 +694,7 @@ internal static class WinReadAloud
                 // the tray icon and the message loop). Writing a log file or playing a sound
                 // from here can stall the whole app, which looks exactly like "Windows hangs".
                 // Hand the work to a background thread and log there.
-                ReadSelection();
+                ReadSelection(true);
             }
 
             lastX = x;
@@ -792,6 +799,53 @@ internal static class WinReadAloud
     {
         bool ok = WiggleDetector.SelfCheck(); // the shared detector from ../Wiggle.cs
 
+        void Check(string name, bool pass)
+        {
+            Console.WriteLine($"{(pass ? "PASS" : "FAIL")} {name}");
+            ok &= pass;
+        }
+
+        Check("console selection layout", Marshal.SizeOf<Native.CONSOLE_SELECTION_INFO>() == 16
+            && Marshal.OffsetOf<Native.CONSOLE_SELECTION_INFO>(nameof(Native.CONSOLE_SELECTION_INFO.dwSelectionAnchor)).ToInt32() == 4
+            && Marshal.OffsetOf<Native.CONSOLE_SELECTION_INFO>(nameof(Native.CONSOLE_SELECTION_INFO.srSelection)).ToInt32() == 8);
+        var selection = new Native.CONSOLE_SELECTION_INFO
+        {
+            dwFlags = 2, dwSelectionAnchor = new Native.COORD(12, 5),
+            srSelection = new Native.SMALL_RECT { Left = 8, Top = 5, Right = 12, Bottom = 5 },
+        };
+        Check("console rectangle", ConsoleSelection.TryBounds(selection, out var rect)
+            && rect.Left == 8 && rect.Right == 12 && rect.Top == 5 && rect.Bottom == 5);
+        selection.srSelection.Top = 4;
+        Check("ambiguous classic multiline skipped", !ConsoleSelection.TryBounds(selection, out _));
+        selection.srSelection.Top = 5;
+        selection.dwFlags = 0;
+        Check("no console selection", !ConsoleSelection.TryBounds(selection, out _));
+        Check("wiggle debounce only", TooSoon(true, 5, 3, 10) && !TooSoon(false, 5, 3, 10)
+            && !TooSoon(true, 2, null, 10) && !TooSoon(true, 13, 3, 10));
+        using var wave = PopSound.CreateWave();
+        using var reader = new BinaryReader(wave);
+        Check("PCM pop framing", reader.ReadUInt32() == 0x46464952 && reader.ReadInt32() == wave.Length - 8
+            && reader.ReadUInt32() == 0x45564157 && reader.ReadUInt32() == 0x20746D66 && reader.ReadInt32() == 16
+            && reader.ReadUInt16() == 1 && reader.ReadUInt16() == 1 && reader.ReadInt32() == 44100
+            && reader.ReadInt32() == 88200 && reader.ReadUInt16() == 2 && reader.ReadUInt16() == 16
+            && reader.ReadUInt32() == 0x61746164 && reader.ReadInt32() == wave.Length - 44 && wave.Length > 44);
+
+        long old = PiperVoice.Reserve();
+        long current = PiperVoice.Reserve();
+        int staleActions = 0;
+        PiperVoice.PlayCurrent(old, () => staleActions++, () => false, () => staleActions++);
+        Check("superseded read cannot start speech", !PiperVoice.IfCurrent(old, () => staleActions++) && staleActions == 0);
+        using var started = new ManualResetEventSlim();
+        using var closed = new ManualResetEventSlim();
+        var voice = new Thread(() => PiperVoice.PlayCurrent(current, started.Set, () => true, closed.Set))
+        { IsBackground = true };
+        voice.Start();
+        bool playing = started.Wait(TimeSpan.FromSeconds(10));
+        long next = PiperVoice.Reserve();
+        bool replacedAfterClose = false;
+        PiperVoice.PlayCurrent(next, () => replacedAfterClose = closed.IsSet, () => false, () => { });
+        Check("stop then replacement closes first playback", playing && voice.Join(10000) && replacedAfterClose);
+
         (double Speed, int Want)[] rates = [(0.5, -10), (1.0, 0), (1.5, 2), (2.0, 5), (2.5, 8), (3.0, 10)];
         foreach ((double speed, int want) in rates)
         {
@@ -802,6 +856,24 @@ internal static class WinReadAloud
                               + (pass ? "" : $" (want {want})"));
         }
 
+        using var ownerStarted = new ManualResetEventSlim();
+        using var releaseOwner = new ManualResetEventSlim();
+        using var ownerClosed = new ManualResetEventSlim();
+        var owner = new Thread(() => PiperVoice.RunCurrent(next, () =>
+        {
+            ownerStarted.Set();
+            releaseOwner.Wait(TimeSpan.FromSeconds(10));
+            ownerClosed.Set();
+        })) { IsBackground = true };
+        owner.Start();
+        bool entered = ownerStarted.Wait(TimeSpan.FromSeconds(10));
+        bool bounded = !PiperVoice.Shutdown(50, () => { });
+        bool admitted = false;
+        PiperVoice.RunCurrent(PiperVoice.Reserve(), () => admitted = true);
+        releaseOwner.Set();
+        bool drained = PiperVoice.Shutdown(10000, () => { });
+        Check("shutdown bounds wait, rejects new work and drains owner cleanup",
+            entered && bounded && !admitted && drained && ownerClosed.IsSet && owner.Join(10000));
         return ok;
     }
 }
@@ -955,7 +1027,7 @@ internal static class Native
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool ReadConsoleOutputCharacter(
-        nint hConsoleOutput, char[] lpBuffer, uint nLength, COORD dwReadCoord, out uint lpNumberOfCharsRead);
+        nint hConsoleOutput, [Out] char[] lpBuffer, uint nLength, COORD dwReadCoord, out uint lpNumberOfCharsRead);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetConsoleSelectionInfo(out CONSOLE_SELECTION_INFO lpConsoleSelectionInfo);
@@ -998,12 +1070,18 @@ internal static class Native
         }
     }
 
-    // wincon.h: the drag anchor and the current end of the console selection.
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SMALL_RECT
+    {
+        public short Left, Top, Right, Bottom;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct CONSOLE_SELECTION_INFO
     {
-        public COORD dwSelection;
+        public uint dwFlags;
         public COORD dwSelectionAnchor;
+        public SMALL_RECT srSelection;
     }
 
     [DllImport("user32.dll", SetLastError = true)]

@@ -8,7 +8,7 @@
 // and because that happened on a background thread the whole resident app died on the first read.
 //
 // So: when SAPI has no voice, ReadAloud speaks through Piper instead — a portable, offline,
-// neural TTS (ONNX). piper.exe renders the text to a WAV, which we play with SoundPlayer.
+// neural TTS (ONNX). piper.exe renders the text to a WAV, which we play through Windows waveform audio.
 // No cloud, no API key, no admin rights, no Windows component needed.
 //
 // Piper also gives us the speed control for free: --length_scale stretches the phonemes
@@ -25,13 +25,17 @@
 
 using System.Diagnostics;
 using System.Globalization;
-using System.Media;
+using System.Runtime.InteropServices;
 
 internal static class PiperVoice
 {
     private static readonly object Gate = new();
     private static Process? proc;   // synthesis in flight
-    private static SoundPlayer? player; // audio in flight
+    private static bool playing;
+
+    private static long generation;
+    private static int closing, owners;
+    private static bool Current(long ticket) => Volatile.Read(ref closing) == 0 && ticket == generation;
 
     // ---- locating piper ----
 
@@ -136,9 +140,15 @@ internal static class PiperVoice
     /// <summary>
     /// Renders <paramref name="text"/> with Piper and plays it. Blocking — call it from a
     /// background thread. Piper renders the whole utterance to a WAV first (it is ~20x faster
-    /// than real time, so this is barely noticeable) and SoundPlayer then plays that file.
+    /// than real time, so this is barely noticeable) and Windows then plays that file.
     /// </summary>
-    public static void Speak(string text, double speed)
+    public static void Speak(string text, double speed, long? ticket = null)
+    {
+        long request = ticket ?? Reserve();
+        RunCurrent(request, () => Synthesize(text, speed, request));
+    }
+
+    private static void Synthesize(string text, double speed, long request)
     {
         string? exe = PiperExe();
         string? model = VoiceModel();
@@ -146,8 +156,6 @@ internal static class PiperVoice
         {
             return;
         }
-
-        Stop();
 
         string wav = Path.Combine(Path.GetTempPath(), $"readaloud-{Guid.NewGuid():N}.wav");
         var psi = new ProcessStartInfo(exe)
@@ -170,11 +178,13 @@ internal static class PiperVoice
 
         WinReadAloud.Log($"piper: start (len {text.Length}, length_scale {lengthScale:0.###})");
 
+        Process? p = null;
         try
         {
-            using Process p = Process.Start(psi) ?? throw new InvalidOperationException("piper did not start");
             lock (Gate)
             {
+                if (!Current(request)) return;
+                p = Process.Start(psi) ?? throw new InvalidOperationException("piper did not start");
                 proc = p;
             }
 
@@ -185,41 +195,24 @@ internal static class PiperVoice
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
 
-            p.StandardInput.Write(text.Replace("\r\n", "\n"));
-            p.StandardInput.Write('\n');
-            p.StandardInput.Close();
-            p.WaitForExit();
-
-            lock (Gate)
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+            using var deadline = timeout.Token.Register(() => TryKill(p));
+            try
             {
-                if (ReferenceEquals(proc, p))
-                {
-                    proc = null;
-                }
+                p.StandardInput.WriteLineAsync(text.Replace("\r\n", "\n").AsMemory(), timeout.Token).GetAwaiter().GetResult();
+                p.StandardInput.Close();
+                p.WaitForExitAsync(timeout.Token).GetAwaiter().GetResult();
             }
+            catch (OperationCanceledException) { return; }
 
-            if (!File.Exists(wav))
+            if (p.ExitCode != 0 || !File.Exists(wav))
             {
                 WinReadAloud.Log("piper: no wav produced");
                 return; // piper failed (bad model, missing espeak data) — stay silent, do not crash
             }
 
-            var sp = new SoundPlayer(wav);
-            lock (Gate)
-            {
-                player = sp;
-            }
-
-            sp.PlaySync();
-            WinReadAloud.Log("piper: playback finished");
-
-            lock (Gate)
-            {
-                if (ReferenceEquals(player, sp))
-                {
-                    player = null;
-                }
-            }
+            var wave = new WavePlayback(wav);
+            PlayCurrent(request, wave.Start, wave.IsPlaying, wave.Close);
         }
         catch (Exception ex)
         {
@@ -228,45 +221,160 @@ internal static class PiperVoice
         }
         finally
         {
+            lock (Gate)
+            {
+                if (ReferenceEquals(proc, p)) proc = null;
+            }
+            if (p != null)
+            {
+                try
+                {
+                    if (!p.HasExited)
+                    {
+                        p.Kill(entireProcessTree: true);
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception) { }
+                catch (InvalidOperationException) { }
+                finally { p.Dispose(); }
+            }
+            try { File.Delete(wav); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    internal static void RunCurrent(long request, Action work)
+    {
+        lock (Gate)
+        {
+            if (!Current(request)) return;
+            owners++;
+        }
+        try { work(); }
+        finally
+        {
+            lock (Gate) { owners--; Monitor.PulseAll(Gate); }
+        }
+    }
+
+    internal static bool IfCurrent(long request, Action action)
+    {
+        lock (Gate)
+        {
+            if (!Current(request)) return false;
+            action();
+            return true;
+        }
+    }
+
+    internal static void PlayCurrent(long request, Action start, Func<bool> active, Action close)
+    {
+        lock (Gate)
+        {
+            while (playing && Current(request)) Monitor.Wait(Gate);
+            if (!Current(request)) return;
+            playing = true;
             try
             {
-                if (File.Exists(wav))
-                {
-                    File.Delete(wav);
-                }
+                start();
+                while (Current(request) && active()) Monitor.Wait(Gate, 50);
             }
-            catch (IOException)
+            finally
             {
-                // temp file left behind; Windows will clear %TEMP% eventually
+                try { close(); }
+                finally { playing = false; Monitor.PulseAll(Gate); }
             }
         }
     }
 
-    /// <summary>Silences whatever Piper is doing right now.</summary>
-    public static void Stop()
+    private static void TryKill(Process? child)
     {
-        lock (Gate)
-        {
-            try
-            {
-                player?.Stop();
-            }
-            catch (Exception)
-            {
-                // no player, or the audio device is gone
-            }
+        try { if (child != null && !child.HasExited) child.Kill(entireProcessTree: true); }
+        catch (System.ComponentModel.Win32Exception) { }
+        catch (InvalidOperationException) { }
+    }
 
-            try
+    private static long Advance()
+    {
+        generation++;
+        Monitor.PulseAll(Gate);
+        TryKill(proc);
+        return generation;
+    }
+
+    internal static long Reserve()
+    {
+        lock (Gate) return Volatile.Read(ref closing) == 0 ? Advance() : generation;
+    }
+
+    internal static bool Shutdown(int milliseconds, Action stopOther)
+    {
+        Interlocked.Exchange(ref closing, 1);
+        var cleanup = System.Threading.Tasks.Task.Run(() =>
+        {
+            lock (Gate) Advance();
+            try { stopOther(); }
+            finally
             {
-                if (proc != null && !proc.HasExited)
-                {
-                    proc.Kill(entireProcessTree: true);
-                }
+                lock (Gate)
+                    while (owners != 0) Monitor.Wait(Gate);
             }
-            catch (Exception)
-            {
-                // already gone
-            }
+        });
+        try { return cleanup.Wait(milliseconds); }
+        catch (AggregateException) { return false; }
+    }
+
+    private sealed class WavePlayback(string path)
+    {
+        private readonly string alias = $"ra{Guid.NewGuid():N}";
+        private uint device;
+        private bool opened;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Status
+        {
+            public nuint Callback, Result;
+            public uint Item, Track;
+        }
+
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint mciSendStringW(string command, nint result, uint count, nint callback);
+
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint mciGetDeviceIDW(string name);
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        private static extern uint mciSendCommandW(uint deviceID, uint command, nuint flags, ref Status status);
+
+        private static void Check(uint error)
+        {
+            if (error != 0) throw new IOException($"Windows audio error {error}");
+        }
+
+        private static void Send(string command) => Check(mciSendStringW(command, 0, 0, 0));
+
+        internal void Start()
+        {
+            Send($"open \"{path}\" type waveaudio alias {alias}");
+            opened = true;
+            device = mciGetDeviceIDW(alias);
+            if (device == 0) throw new IOException("Windows audio device not found");
+            Send($"play {alias}");
+        }
+
+        internal bool IsPlaying()
+        {
+            const uint MciStatus = 0x0814, StatusItem = 0x100, Mode = 4, Play = 526;
+            var status = new Status { Item = Mode };
+            Check(mciSendCommandW(device, MciStatus, StatusItem, ref status));
+            return status.Result == Play;
+        }
+
+        internal void Close()
+        {
+            if (opened) Send($"close {alias} wait");
         }
     }
 }

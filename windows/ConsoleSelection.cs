@@ -49,6 +49,13 @@ internal static class ConsoleSelection
         return flavor == Flavor.Classic ? ReadClassic(hwnd) : "";
     }
 
+    internal static bool TryBounds(Native.CONSOLE_SELECTION_INFO sel, out Native.SMALL_RECT rect)
+    {
+        rect = sel.srSelection;
+        return (sel.dwFlags & 2) != 0 && rect.Left >= 0 && rect.Top >= 0
+            && rect.Right >= rect.Left && rect.Bottom == rect.Top;
+    }
+
     private static string ReadClassic(IntPtr hwnd)
     {
         Native.GetWindowThreadProcessId(hwnd, out uint pid);
@@ -59,15 +66,11 @@ internal static class ConsoleSelection
 
         try
         {
-            if (!Native.GetConsoleSelectionInfo(out Native.CONSOLE_SELECTION_INFO sel))
+            if (!Native.GetConsoleSelectionInfo(out Native.CONSOLE_SELECTION_INFO sel)
+                || !TryBounds(sel, out var rect))
             {
                 return ""; // no selection in the console
             }
-
-            int x0 = Math.Min(sel.dwSelection.X, sel.dwSelectionAnchor.X);
-            int y0 = Math.Min(sel.dwSelection.Y, sel.dwSelectionAnchor.Y);
-            int x1 = Math.Max(sel.dwSelection.X, sel.dwSelectionAnchor.X);
-            int y1 = Math.Max(sel.dwSelection.Y, sel.dwSelectionAnchor.Y);
 
             nint handle = Native.GetStdHandle(Native.STD_OUTPUT_HANDLE);
             if (handle == 0 || handle == -1)
@@ -76,15 +79,13 @@ internal static class ConsoleSelection
             }
 
             var text = new StringBuilder();
-            for (int y = y0; y <= y1; y++)
+            int want = rect.Right - rect.Left + 1;
+            var buffer = new char[want];
+            for (int y = rect.Top; y <= rect.Bottom; y++)
             {
-                // first and last row start at the selection edge, rows in between start at the
-                // left edge of the selection too (the selection is a rectangle in the buffer)
-                int want = (y == y1) ? x1 - x0 + 1 : Math.Max(x1 - x0 + 1, 200);
-                var buffer = new char[want];
                 uint read;
                 if (!Native.ReadConsoleOutputCharacter(
-                        handle, buffer, (uint)want, new Native.COORD((short)x0, (short)y), out read)
+                        handle, buffer, (uint)want, new Native.COORD(rect.Left, (short)y), out read)
                     || read == 0)
                 {
                     continue;
