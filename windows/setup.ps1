@@ -104,7 +104,7 @@ $PiperUrl = 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/pip
 $VoiceBase = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx'
 
 function Test-PiperFile($Path) {
-    $file = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     return ($null -ne $file -and -not $file.PSIsContainer -and $file.Length -gt 0)
 }
 
@@ -120,7 +120,7 @@ function Install-PiperVoiceFile($Uri, $Path) {
         if (-not (Test-PiperFile $Path)) { throw "Missing installed file: $Path" }
     }
     finally {
-        Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
     }
 }
 
