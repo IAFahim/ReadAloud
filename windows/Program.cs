@@ -378,6 +378,9 @@ internal static class WinReadAloud
     private static bool TooSoon(bool wiggle, long now, long? previous, long interval) =>
         wiggle && previous.HasValue && now - previous.Value < interval;
 
+    private static string CaptureClipboard(bool useCopyKey, bool terminal, Func<bool, string> copy, Func<string> clipboard) =>
+        useCopyKey ? copy(terminal) : clipboard();
+
     private static void DoRead(bool wiggle = false, bool waitForSpeech = false)
     {
         if (Interlocked.Exchange(ref readBusy, 1) == 1)
@@ -408,7 +411,7 @@ internal static class WinReadAloud
             string got;
             if (flavor == ConsoleSelection.Flavor.None)
             {
-                got = cfg.UseCopyKey ? GetSelection() : FastClipboardText();
+                got = CaptureClipboard(cfg.UseCopyKey, false, GetSelection, FastClipboardText);
                 if (!cfg.UseCopyKey)
                 {
                     Log("no-key mode: read the clipboard as it is");
@@ -437,7 +440,7 @@ internal static class WinReadAloud
 
                 // Windows Terminal: Ctrl+Shift+C is its copy shortcut. It does not signal the
                 // running program, so it is safe even while a command is busy.
-                got = GetSelection(copyKeys: true);
+                got = CaptureClipboard(cfg.UseCopyKey, true, GetSelection, FastClipboardText);
             }
 
             text = TextUtil.Clean(got);
@@ -822,6 +825,19 @@ internal static class WinReadAloud
         Check("no console selection", !ConsoleSelection.TryBounds(selection, out _));
         Check("wiggle debounce only", TooSoon(true, 5, 3, 10) && !TooSoon(false, 5, 3, 10)
             && !TooSoon(true, 2, null, 10) && !TooSoon(true, 13, 3, 10));
+        int copyCalls = 0;
+        string Copy(bool terminal)
+        {
+            copyCalls++;
+            return terminal ? "terminal" : "desktop";
+        }
+        string ClipboardText() => "existing";
+        Check("no-copy mode reads clipboard without key injection",
+            CaptureClipboard(false, true, Copy, ClipboardText) == "existing"
+            && CaptureClipboard(false, false, Copy, ClipboardText) == "existing" && copyCalls == 0);
+        Check("enabled copy mode selects the matching shortcut",
+            CaptureClipboard(true, true, Copy, ClipboardText) == "terminal"
+            && CaptureClipboard(true, false, Copy, ClipboardText) == "desktop" && copyCalls == 2);
         using var wave = PopSound.CreateWave();
         using var reader = new BinaryReader(wave);
         Check("PCM pop framing", reader.ReadUInt32() == 0x46464952 && reader.ReadInt32() == wave.Length - 8

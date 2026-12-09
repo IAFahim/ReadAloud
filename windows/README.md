@@ -82,8 +82,9 @@ copies nothing. So ReadAloud does not do that in a terminal:
 - **cmd.exe / PowerShell in a classic console window**: a single-row selection is read out of
   the console buffer. Multiline selection is skipped because the console does not tell this
   path whether the span is rectangular or continuous. No key is sent to a classic console.
-- **Windows Terminal**: `Ctrl+Shift+C`, which is Terminal's own copy shortcut and does not
-  signal the running program.
+- **Windows Terminal**: with copy-key mode on, ReadAloud uses `Ctrl+Shift+C`, which does not
+  interrupt the running command. With copy-key mode off, it reads the existing clipboard and
+  sends no key.
 
 Turn the whole thing off with **Wiggle → Read in terminal windows**.
 

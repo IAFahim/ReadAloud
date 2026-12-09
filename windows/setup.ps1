@@ -98,32 +98,79 @@ Write-Host "[ok]   Built $Exe"
 $PiperDir = Join-Path $RepoDir 'piper'
 $PiperExe = Join-Path $PiperDir 'piper\piper.exe'
 $PiperVoiceDir = Join-Path $PiperDir 'voices'
+$PiperModel = Join-Path $PiperVoiceDir 'en_US-amy-medium.onnx'
+$PiperConfig = "$PiperModel.json"
 $PiperUrl = 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip'
 $VoiceBase = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx'
+
+function Test-PiperFile($Path) {
+    $file = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    return ($null -ne $file -and -not $file.PSIsContainer -and $file.Length -gt 0)
+}
+
+function Install-PiperVoiceFile($Uri, $Path) {
+    if (Test-PiperFile $Path) { return }
+    $dir = Split-Path -Parent $Path
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $temp = Join-Path $dir ('.readaloud-download-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        Invoke-WebRequest -Uri $Uri -OutFile $temp -UseBasicParsing
+        if (-not (Test-PiperFile $temp)) { throw "Empty download: $Uri" }
+        Move-Item -LiteralPath $temp -Destination $Path -Force
+        if (-not (Test-PiperFile $Path)) { throw "Missing installed file: $Path" }
+    }
+    finally {
+        Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-PiperExecutable($Uri, $Path) {
+    if (Test-PiperFile $Path) { return }
+    $dest = Split-Path -Parent $Path
+    $root = Split-Path -Parent $dest
+    $stage = Join-Path $root ('.readaloud-piper-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        $zip = Join-Path $stage 'piper.zip'
+        Invoke-WebRequest -Uri $Uri -OutFile $zip -UseBasicParsing
+        if (-not (Test-PiperFile $zip)) { throw 'Empty Piper archive' }
+        Expand-Archive -LiteralPath $zip -DestinationPath $stage
+        $source = Join-Path $stage 'piper'
+        $exe = Join-Path $source 'piper.exe'
+        if (-not (Test-PiperFile $exe)) { throw 'Piper archive is missing its executable' }
+
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        Get-ChildItem -LiteralPath $source -Force | Where-Object { $_.Name -ne 'piper.exe' } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
+        }
+        Move-Item -LiteralPath $exe -Destination $Path -Force
+        if (-not (Test-PiperFile $Path)) { throw 'Piper executable was not installed' }
+    }
+    finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 if ($env:READALOUD_SKIP_PIPER -eq '1') {
     Write-Host '[--]   Skipping the Piper voice (READALOUD_SKIP_PIPER=1).'
 }
-elseif (Test-Path $PiperExe) {
+elseif ((Test-PiperFile $PiperExe) -and (Test-PiperFile $PiperModel) -and (Test-PiperFile $PiperConfig)) {
     Write-Host '[ok]   Piper voice already downloaded.'
 }
 else {
-    try {
-        Write-Host '[..]   Downloading the offline voice (Piper, ~85 MB) ...'
-        $zip = Join-Path $env:TEMP 'piper_windows_amd64.zip'
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $PiperUrl -OutFile $zip -UseBasicParsing
-        New-Item -ItemType Directory -Path $PiperDir -Force | Out-Null
-        Expand-Archive -Path $zip -DestinationPath $PiperDir -Force
-        Remove-Item $zip -ErrorAction SilentlyContinue
-
-        New-Item -ItemType Directory -Path $PiperVoiceDir -Force | Out-Null
-        Invoke-WebRequest -Uri $VoiceBase -OutFile (Join-Path $PiperVoiceDir 'en_US-amy-medium.onnx') -UseBasicParsing
-        Invoke-WebRequest -Uri ($VoiceBase + '.json') -OutFile (Join-Path $PiperVoiceDir 'en_US-amy-medium.onnx.json') -UseBasicParsing
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Write-Host '[..]   Checking missing parts of the offline Piper voice ...'
+    try { Install-PiperExecutable $PiperUrl $PiperExe }
+    catch { Write-Host "[!!]   Piper executable unavailable: $_" -ForegroundColor Yellow }
+    try { Install-PiperVoiceFile $VoiceBase $PiperModel }
+    catch { Write-Host "[!!]   Piper model unavailable: $_" -ForegroundColor Yellow }
+    try { Install-PiperVoiceFile ($VoiceBase + '.json') $PiperConfig }
+    catch { Write-Host "[!!]   Piper model config unavailable: $_" -ForegroundColor Yellow }
+    if ((Test-PiperFile $PiperExe) -and (Test-PiperFile $PiperModel) -and (Test-PiperFile $PiperConfig)) {
         Write-Host '[ok]   Piper voice ready (used when Windows has no SAPI voice).'
     }
-    catch {
-        Write-Host '[!!]   Could not download the Piper voice - continuing.' -ForegroundColor Yellow
+    else {
+        Write-Host '[!!]   Piper voice incomplete. Re-run setup to retry missing files.' -ForegroundColor Yellow
         Write-Host '       Windows voices (if any) will be used instead.' -ForegroundColor Yellow
     }
 }
