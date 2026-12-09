@@ -5,7 +5,7 @@ Select text anywhere, press **Ctrl plus Win plus S** — or just **wiggle the mo
 > The port below was written on Linux and is now running on real Windows machines. What it does
 > on your machine depends a little on what your Windows install ships with, so read
 > [the voice section](#the-voice) — and if something misbehaves, run
-> `windows\doctor.ps1` (see [Troubleshooting](#troubleshooting)).
+> `doctor.ps1` (see [Troubleshooting](#troubleshooting)).
 
 ## Setup
 
@@ -120,7 +120,7 @@ To mute Claude replies without opening the menu, create an empty file at
 Everything the app does is logged to `%TEMP%\readaloud.log`. Run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File %USERPROFILE%\ReadAloud\doctor.ps1
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\ReadAloud\doctor.ps1"
 ```
 
 It prints the running process, the settings, the last log lines, which voice is available and
