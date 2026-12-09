@@ -34,6 +34,7 @@ using System.Globalization;
 using System.Media;
 using System.Runtime.InteropServices;
 using System.Speech.Synthesis;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -66,6 +67,35 @@ internal static class WinReadAloud
             return SelfCheck() ? 0 : 1;
         }
 
+        // --pop: play the wiggle acknowledgement sound and exit (handy for tuning it).
+        if (args.Contains("--pop"))
+        {
+            Native.AttachConsole(-1);
+            PopSound.Play();
+            Thread.Sleep(400);
+            return 0;
+        }
+
+        // --read: read the selection in the focused window once and exit (same code path as the
+        // hotkey, without needing a key press - handy for testing).
+        if (args.Contains("--read"))
+        {
+            Native.FreeConsole();
+            DoRead(waitForSpeech: true);
+            return 0;
+        }
+
+        // --say "some text": speak once and exit. Handy for testing the voice without a
+        // selection (and for scripting).
+        int sayAt = Array.IndexOf(args, "--say");
+        if (sayAt >= 0)
+        {
+            Native.AttachConsole(-1);
+            string text = string.Join(" ", args.Skip(sayAt + 1));
+            SpeakBlocking(text);
+            return 0;
+        }
+
         return args.Contains("--claude-hook") ? ClaudeHook() : Resident();
     }
 
@@ -89,18 +119,31 @@ internal static class WinReadAloud
             Visible = true,
         };
 
-        hotkeyWindow = new HotkeyWindow(ReadSelection);
-        if (!Native.RegisterHotKey(hotkeyWindow.Handle, HotkeyId,
-                Native.MOD_CONTROL | Native.MOD_WIN | Native.MOD_NOREPEAT, Native.VK_S))
+        hotkeyWindow = new HotkeyWindow(() => ReadSelection(false));
+        bool hotkeyOk = Native.RegisterHotKey(hotkeyWindow.Handle, HotkeyId,
+            Native.MOD_CONTROL | Native.MOD_WIN | Native.MOD_NOREPEAT, Native.VK_S);
+        if (!hotkeyOk)
         {
-            // almost always "a second copy is already running" — say so instead of dying silently
+            // Ctrl+Win+S is taken by something else on this machine (Windows, another app).
+            // Fall back to Ctrl+Alt+S, which is almost never taken.
+            hotkeyOk = Native.RegisterHotKey(hotkeyWindow.Handle, HotkeyId,
+                Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, Native.VK_S);
+            Log(hotkeyOk
+                ? "hotkey Ctrl+Win+S taken by another program; using Ctrl+Alt+S instead"
+                : "hotkey Ctrl+Win+S AND Ctrl+Alt+S are both taken");
+        }
+
+        if (!hotkeyOk)
+        {
             tray.ShowBalloonTip(5000, "ReadAloud",
-                "Ctrl+Win+S is already taken (another copy running?). The tray menu and mouse wiggle still work.",
+                "Ctrl+Win+S and Ctrl+Alt+S are already taken by another program. "
+                + "The tray menu and mouse wiggle still work.",
                 ToolTipIcon.Warning);
         }
 
         mouseProc = MouseHook;
         mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseProc, Native.GetModuleHandle(null), 0);
+        Log($"started: pid {Environment.ProcessId}, hook=0x{mouseHook:X}, sapiVoice={SapiHasVoice()}, piper={PiperVoice.Available}");
 
         try
         {
@@ -115,6 +158,7 @@ internal static class WinReadAloud
 
             Native.UnregisterHotKey(hotkeyWindow.Handle, HotkeyId);
             tray.Visible = false; // else the dead icon lingers in the tray until you hover it
+            if (!PiperVoice.Shutdown(3000, CancelOtherSpeech)) Log("speech shutdown timed out or failed");
         }
 
         return 0;
@@ -127,6 +171,10 @@ internal static class WinReadAloud
         var mute = new ToolStripMenuItem("Mute Claude replies", null, (_, _) => Edit(s => s.MuteClaude = !s.MuteClaude));
         var wiggleOn = new ToolStripMenuItem("Wiggle to read", null, (_, _) => Edit(s => s.WiggleEnabled = !s.WiggleEnabled));
         var wigglePop = new ToolStripMenuItem("Pop sound", null, (_, _) => Edit(s => s.WigglePop = !s.WigglePop));
+        var wiggleConsole = new ToolStripMenuItem("Read in terminal windows", null,
+            (_, _) => Edit(s => s.WiggleInConsole = !s.WiggleInConsole));
+        var copyKey = new ToolStripMenuItem("Press Ctrl+C to copy (off = clipboard only)", null,
+            (_, _) => Edit(s => s.UseCopyKey = !s.UseCopyKey));
 
         var speed = new ToolStripMenuItem("Speed");
         var speeds = new List<(double Value, ToolStripMenuItem Item)>();
@@ -141,7 +189,7 @@ internal static class WinReadAloud
         }
 
         var wiggle = new ToolStripMenuItem("Wiggle");
-        wiggle.DropDownItems.AddRange([wiggleOn, wigglePop]);
+        wiggle.DropDownItems.AddRange([wiggleOn, wigglePop, wiggleConsole, copyKey]);
 
         var menu = new ContextMenuStrip();
         menu.Items.AddRange(
@@ -160,6 +208,8 @@ internal static class WinReadAloud
             mute.Checked = cfg.MuteClaude;
             wiggleOn.Checked = cfg.WiggleEnabled;
             wigglePop.Checked = cfg.WigglePop;
+            wiggleConsole.Checked = cfg.WiggleInConsole;
+            copyKey.Checked = cfg.UseCopyKey;
             foreach ((double value, ToolStripMenuItem item) in speeds)
             {
                 item.Checked = Math.Abs(cfg.Speed - value) < 0.01;
@@ -191,7 +241,6 @@ internal static class WinReadAloud
 
     private static void Quit()
     {
-        Stop();
         Application.ExitThread(); // unwinds Application.Run, so the finally block cleans up
     }
 
@@ -204,40 +253,234 @@ internal static class WinReadAloud
     internal static int RateFor(double speed) => (int)Math.Round(Math.Clamp(
         speed <= 1.0 ? (speed - 1.0) / 0.5 * 10.0 : (speed - 1.0) / 2.0 * 10.0, -10.0, 10.0));
 
-    private static void Speak(string text)
-    {
-        StopHookProcess(); // a human asked for this read: nothing else gets to talk over it
-        lock (Synth)
-        {
-            Synth.SpeakAsyncCancelAll(); // a new request always wins
-            if (text.Length == 0)
-            {
-                return; // nothing selected = "shut up", exactly like the Linux build
-            }
+    // Does this machine have any SAPI voice at all? Many Windows images (Server, stripped
+    // OEM builds) ship with none, and System.Speech then throws
+    // PlatformNotSupportedException("No voice installed on the system") the first time it is
+    // touched. Probed once, with the exception swallowed on purpose.
+    private static bool? sapiHasVoice;
 
+    internal static bool SapiHasVoice()
+    {
+        if (sapiHasVoice == null)
+        {
+            try
+            {
+                sapiHasVoice = Synth.GetInstalledVoices().Count > 0;
+            }
+            catch (Exception)
+            {
+                sapiHasVoice = false;
+            }
+        }
+
+        return sapiHasVoice.Value;
+    }
+
+    private static void Speak(string text, long request)
+    {
+        bool fallback = false;
+        if (!PiperVoice.IfCurrent(request, () =>
+        {
+            StopHookProcess();
+            if (SapiHasVoice())
+            {
+                try
+                {
+                    lock (Synth)
+                    {
+                        Synth.SpeakAsyncCancelAll();
+                        Synth.Rate = RateFor(cfg.Speed);
+                        Synth.SpeakAsync(text);
+                    }
+                    return;
+                }
+                catch (Exception) { }
+            }
+            fallback = true;
+        })) return;
+
+        if (fallback) PiperVoice.Speak(text, cfg.Speed, request);
+    }
+
+    /// <summary>Speaks and waits for the audio to finish (used by --say and the Claude hook).</summary>
+    private static void SpeakBlocking(string text, long? request = null)
+    {
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        if (!SapiHasVoice())
+        {
+            PiperVoice.Speak(text, cfg.Speed, request);
+            return;
+        }
+
+        try
+        {
             Synth.Rate = RateFor(cfg.Speed);
-            Synth.SpeakAsync(text);
+            Synth.Speak(text);
+        }
+        catch (Exception)
+        {
+            PiperVoice.Speak(text, cfg.Speed, request);
         }
     }
 
     private static void Stop()
     {
-        lock (Synth)
-        {
-            Synth.SpeakAsyncCancelAll();
-        }
+        long request = PiperVoice.Reserve();
+        PiperVoice.IfCurrent(request, CancelOtherSpeech);
+    }
 
+    private static void CancelOtherSpeech()
+    {
+        try
+        {
+            lock (Synth) Synth.SpeakAsyncCancelAll();
+        }
+        catch (Exception) { }
         StopHookProcess();
     }
 
     // Clipboard juggling plus a wait of up to ~400ms must NOT run on the UI thread: Windows quietly
     // uninstalls a low-level mouse hook whose thread stops pumping messages (LowLevelHooksTimeout),
     // which would kill wiggle-to-read after the first use.
-    private static void ReadSelection()
+    private static void ReadSelection(bool wiggle)
     {
-        var t = new Thread(() => Speak(TextUtil.Clean(GetSelection()))) { IsBackground = true };
+        // A speech failure must never take the resident app down: an unhandled exception on this
+        // thread kills the whole process (tray icon, hotkey and wiggle included).
+        var t = new Thread(() =>
+        {
+            try
+            {
+                DoRead(wiggle);
+            }
+            catch (Exception)
+            {
+                // swallow: the app stays alive, the next read may well work
+            }
+        })
+        { IsBackground = true };
         t.SetApartmentState(ApartmentState.STA); // Clipboard requires STA
         t.Start();
+    }
+
+    // One read at a time. Two overlapping reads mean two clipboard round-trips and two speech
+    // engines fighting over the clipboard and the speakers, which is what makes Windows feel
+    // like it is freezing.
+    private static int readBusy;
+
+    private static long? lastWiggleMs;
+    private static string lastSpoken = "";
+    private static long lastSpokenMs;
+
+    private static bool TooSoon(bool wiggle, long now, long? previous, long interval) =>
+        wiggle && previous.HasValue && now - previous.Value < interval;
+
+    private static string CaptureClipboard(bool useCopyKey, bool terminal, Func<bool, string> copy, Func<string> clipboard) =>
+        useCopyKey ? copy(terminal) : clipboard();
+
+    private static void DoRead(bool wiggle = false, bool waitForSpeech = false)
+    {
+        if (Interlocked.Exchange(ref readBusy, 1) == 1)
+        {
+            return; // a read is already running
+        }
+
+        string text;
+        long request;
+        try
+        {
+            long now = Environment.TickCount64;
+            if (TooSoon(wiggle, now, lastWiggleMs, cfg.WiggleMinIntervalMs))
+            {
+                return; // too soon after the last one
+            }
+
+            if (wiggle)
+            {
+                lastWiggleMs = now;
+            }
+
+            IntPtr fg = Native.GetForegroundWindow();
+            string cls = Native.ClassName(fg);
+            ConsoleSelection.Flavor flavor = ConsoleSelection.Classify(cls);
+            Log($"read start, foreground={cls} ({flavor})");
+
+            string got;
+            if (flavor == ConsoleSelection.Flavor.None)
+            {
+                got = CaptureClipboard(cfg.UseCopyKey, false, GetSelection, FastClipboardText);
+                if (!cfg.UseCopyKey)
+                {
+                    Log("no-key mode: read the clipboard as it is");
+                }
+            }
+            else if (flavor == ConsoleSelection.Flavor.Classic)
+            {
+                if (!cfg.WiggleInConsole)
+                {
+                    Log("terminal: skipped (Read in terminal windows is off)");
+                    return; // terminals are off
+                }
+
+                // Read the console's own selection. Never press Ctrl+C here: in cmd/PowerShell
+                // that is SIGINT and it would kill the command the user is running.
+                got = ConsoleSelection.Read(fg, flavor);
+                Log($"console selection: {got.Length} chars");
+            }
+            else
+            {
+                if (!cfg.WiggleInConsole)
+                {
+                    Log("terminal: skipped (Read in terminal windows is off)");
+                    return;
+                }
+
+                // Windows Terminal: Ctrl+Shift+C is its copy shortcut. It does not signal the
+                // running program, so it is safe even while a command is busy.
+                got = CaptureClipboard(cfg.UseCopyKey, true, GetSelection, FastClipboardText);
+            }
+
+            text = TextUtil.Clean(got);
+            if (text.Length == 0)
+            {
+                lastSpoken = "";
+                Stop();
+                return;
+            }
+
+            if (text == lastSpoken && TooSoon(wiggle, now, lastSpokenMs, cfg.WiggleRepeatSec * 1000L))
+            {
+                Log("same text again, skipped");
+                return; // the same text again right away: skip it
+            }
+
+            lastSpoken = text;
+            lastSpokenMs = now;
+            request = PiperVoice.Reserve();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref readBusy, 0); // free the slot BEFORE speaking: speaking can
+                                                    // take a minute and must not block new reads
+        }
+
+        Log($"speaking {text.Length} chars");
+
+        if (wiggle && cfg.WigglePop)
+        {
+            // on its own thread: a sound device that is busy must never hold up the read
+            var pop = new Thread(PopSound.Play) { IsBackground = true };
+            pop.Start();
+        }
+
+        if (waitForSpeech)
+        {
+            if (PiperVoice.IfCurrent(request, StopHookProcess)) SpeakBlocking(text, request);
+        }
+        else Speak(text, request);
     }
 
     // ---- selection capture ----
@@ -249,33 +492,91 @@ internal static class WinReadAloud
     //     a PDF viewer with copy disabled, most games: nothing comes back)
     //   - only TEXT is restored. A copied image or file list is lost; that is the price of the trick.
     //   - if the app fills the clipboard slower than the wait below, the read comes back empty.
-    private static string GetSelection()
+    private static string GetSelection(bool copyKeys = false)
     {
-        string saved = ClipboardText();
-        try
-        {
-            Clipboard.Clear(); // so a stale clipboard cannot be mistaken for the new selection
-        }
-        catch (ExternalException)
-        {
-            // another app has the clipboard open right now; carry on and let the read decide
-        }
+        // NO Clipboard.Clear() here. Clearing (and then restoring) the clipboard on every wiggle
+        // makes every app with a clipboard listener - Explorer, the browser, the editor, the RDP
+        // client - re-read it and repaint, and when the clipboard is contended the .NET clipboard
+        // calls block for a second at a time. That is what made the whole desktop feel like it
+        // froze. Instead we watch the clipboard SEQUENCE NUMBER: if it changes, the focused app
+        // copied something and we take it.
+        string saved = FastClipboardText();
+        uint seq0 = Native.GetClipboardSequenceNumber();
 
-        SendCtrlC();
+        if (copyKeys)
+        {
+            SendCtrlShiftC();
+        }
+        else
+        {
+            SendCtrlC();
+        }
 
         string got = "";
-        for (int i = 0; i < 20 && got.Length == 0; i++)
+        for (int i = 0; i < 25 && got.Length == 0; i++)
         {
-            Thread.Sleep(20); // up to 400ms for the focused app to answer the keystroke
-            got = ClipboardText();
+            Thread.Sleep(20); // up to ~500ms for the focused app to answer the keystroke
+            if (Native.GetClipboardSequenceNumber() != seq0)
+            {
+                got = FastClipboardText();
+            }
         }
 
-        if (saved.Length > 0)
+        Log($"selection: seq {seq0}->{Native.GetClipboardSequenceNumber()} got={got.Length} chars");
+
+        if (got.Length > 0 && saved.Length > 0 && got != saved)
         {
-            SetClipboardText(saved);
+            SetClipboardText(saved); // put the user's own clipboard back
         }
 
         return got;
+    }
+
+    // Reads CF_UNICODETEXT straight from the clipboard, with a short retry budget. The WinForms
+    // Clipboard class blocks for ~1s per call when another app holds the clipboard open; this one
+    // gives up after ~100ms instead of stalling the read.
+    private static string FastClipboardText()
+    {
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            if (!Native.OpenClipboard(IntPtr.Zero))
+            {
+                Thread.Sleep(15);
+                continue;
+            }
+
+            try
+            {
+                nint data = Native.GetClipboardData(13); // CF_UNICODETEXT
+                if (data == 0)
+                {
+                    return "";
+                }
+
+                nint locked = Native.GlobalLock(data);
+                if (locked == 0)
+                {
+                    return "";
+                }
+
+                try
+                {
+                    // CF_UNICODETEXT is a null-terminated UTF-16 string
+                    string s = Marshal.PtrToStringUni(locked) ?? "";
+                    return s;
+                }
+                finally
+                {
+                    Native.GlobalUnlock(data);
+                }
+            }
+            finally
+            {
+                Native.CloseClipboard();
+            }
+        }
+
+        return ""; // someone else is holding the clipboard; carry on
     }
 
     private static string ClipboardText()
@@ -290,16 +591,65 @@ internal static class WinReadAloud
         }
     }
 
+    // Writes the clipboard back, but only when we actually changed it. Uses the WinForms API
+    // (it is the only one that can set CF_UNICODETEXT properly) and never throws.
     private static void SetClipboardText(string s)
     {
         try
         {
             Clipboard.SetText(s);
         }
-        catch (ExternalException)
+        catch (Exception)
         {
             // lost the race to restore it; the user keeps whatever the selection was
         }
+    }
+
+    // ---- diagnostics: a plain text log next to the app, so a hang can be found after the fact --
+
+    private static readonly object LogGate = new();
+    private static string LogPath =>
+        Path.Combine(Path.GetTempPath(), "readaloud.log");
+
+    internal static void Log(string message)
+    {
+        try
+        {
+            lock (LogGate)
+            {
+                var info = new FileInfo(LogPath);
+                if (info.Exists && info.Length > 512 * 1024)
+                {
+                    info.Delete();
+                }
+
+                File.AppendAllText(
+                    LogPath,
+                    $"{DateTime.Now:HH:mm:ss.fff} [{Environment.ProcessId}] {message}{Environment.NewLine}");
+            }
+        }
+        catch (Exception)
+        {
+            // logging must never break anything
+        }
+    }
+
+    private static void SendCtrlShiftC()
+    {
+        // Windows Terminal's copy shortcut. Harmless to a running program (unlike Ctrl+C),
+        // so it is safe to use where a Ctrl+C would interrupt something.
+        Thread.Sleep(40);
+        Native.Key(Native.VK_LWIN, up: true);
+        Native.Key(Native.VK_RWIN, up: true);
+        Native.Key(Native.VK_ALT, up: true);
+        Native.Key(Native.VK_SHIFT, up: true);
+
+        Native.Key(Native.VK_SHIFT, up: false);
+        Native.Key(Native.VK_CONTROL, up: false);
+        Native.Key(Native.VK_C, up: false);
+        Native.Key(Native.VK_C, up: true);
+        Native.Key(Native.VK_CONTROL, up: true);
+        Native.Key(Native.VK_SHIFT, up: true);
     }
 
     private static void SendCtrlC()
@@ -331,15 +681,23 @@ internal static class WinReadAloud
         if (code >= 0 && wParam == Native.WM_MOUSEMOVE && cfg.WiggleEnabled)
         {
             int x = Marshal.ReadInt32(lParam); // MSLLHOOKSTRUCT starts with POINT pt
-            if (lastX != int.MinValue
-                && Detector.Feed(x - lastX, Environment.TickCount64, cfg.WiggleFlips, cfg.WiggleWindowMs))
-            {
-                if (cfg.WigglePop)
-                {
-                    SystemSounds.Asterisk.Play(); // a pop so the shake feels acknowledged
-                }
+            bool flip = lastX != int.MinValue
+                && Detector.Feed(x - lastX, Environment.TickCount64, cfg.WiggleFlips, cfg.WiggleWindowMs);
 
-                ReadSelection();
+            // Wiggling means MOVING the mouse, and people usually do that while holding the left
+            // button to drag out a selection. Reading at that moment presses Ctrl+C into an app
+            // that is in the middle of a drag, and the mouse-up afterwards can start a
+            // drag-and-drop - that is what makes editors and browsers hang or scramble.
+            // So: only read when the button is UP.
+            bool dragging = (Native.GetAsyncKeyState(Native.VK_LBUTTON) & 0x8000) != 0;
+
+            if (flip && !dragging)
+            {
+                // NOTHING heavy in here: this callback runs on the UI thread (the one that owns
+                // the tray icon and the message loop). Writing a log file or playing a sound
+                // from here can stall the whole app, which looks exactly like "Windows hangs".
+                // Hand the work to a background thread and log there.
+                ReadSelection(true);
             }
 
             lastX = x;
@@ -402,8 +760,22 @@ internal static class WinReadAloud
             // no pid file means only "stop" cannot reach us; still worth speaking
         }
 
-        Synth.Rate = RateFor(cfg.Speed);
-        Synth.Speak(text); // blocking on purpose: the process must outlive the speech
+        if (!SapiHasVoice())
+        {
+            PiperVoice.Speak(text, cfg.Speed);
+            return 0;
+        }
+
+        try
+        {
+            Synth.Rate = RateFor(cfg.Speed);
+            Synth.Speak(text); // blocking on purpose: the process must outlive the speech
+        }
+        catch (Exception)
+        {
+            PiperVoice.Speak(text, cfg.Speed);
+        }
+
         return 0;
     }
 
@@ -430,6 +802,66 @@ internal static class WinReadAloud
     {
         bool ok = WiggleDetector.SelfCheck(); // the shared detector from ../Wiggle.cs
 
+        void Check(string name, bool pass)
+        {
+            Console.WriteLine($"{(pass ? "PASS" : "FAIL")} {name}");
+            ok &= pass;
+        }
+
+        Check("console selection layout", Marshal.SizeOf<Native.CONSOLE_SELECTION_INFO>() == 16
+            && Marshal.OffsetOf<Native.CONSOLE_SELECTION_INFO>(nameof(Native.CONSOLE_SELECTION_INFO.dwSelectionAnchor)).ToInt32() == 4
+            && Marshal.OffsetOf<Native.CONSOLE_SELECTION_INFO>(nameof(Native.CONSOLE_SELECTION_INFO.srSelection)).ToInt32() == 8);
+        var selection = new Native.CONSOLE_SELECTION_INFO
+        {
+            dwFlags = 2, dwSelectionAnchor = new Native.COORD(12, 5),
+            srSelection = new Native.SMALL_RECT { Left = 8, Top = 5, Right = 12, Bottom = 5 },
+        };
+        Check("console rectangle", ConsoleSelection.TryBounds(selection, out var rect)
+            && rect.Left == 8 && rect.Right == 12 && rect.Top == 5 && rect.Bottom == 5);
+        selection.srSelection.Top = 4;
+        Check("ambiguous classic multiline skipped", !ConsoleSelection.TryBounds(selection, out _));
+        selection.srSelection.Top = 5;
+        selection.dwFlags = 0;
+        Check("no console selection", !ConsoleSelection.TryBounds(selection, out _));
+        Check("wiggle debounce only", TooSoon(true, 5, 3, 10) && !TooSoon(false, 5, 3, 10)
+            && !TooSoon(true, 2, null, 10) && !TooSoon(true, 13, 3, 10));
+        int copyCalls = 0;
+        string Copy(bool terminal)
+        {
+            copyCalls++;
+            return terminal ? "terminal" : "desktop";
+        }
+        string ClipboardText() => "existing";
+        Check("no-copy mode reads clipboard without key injection",
+            CaptureClipboard(false, true, Copy, ClipboardText) == "existing"
+            && CaptureClipboard(false, false, Copy, ClipboardText) == "existing" && copyCalls == 0);
+        Check("enabled copy mode selects the matching shortcut",
+            CaptureClipboard(true, true, Copy, ClipboardText) == "terminal"
+            && CaptureClipboard(true, false, Copy, ClipboardText) == "desktop" && copyCalls == 2);
+        using var wave = PopSound.CreateWave();
+        using var reader = new BinaryReader(wave);
+        Check("PCM pop framing", reader.ReadUInt32() == 0x46464952 && reader.ReadInt32() == wave.Length - 8
+            && reader.ReadUInt32() == 0x45564157 && reader.ReadUInt32() == 0x20746D66 && reader.ReadInt32() == 16
+            && reader.ReadUInt16() == 1 && reader.ReadUInt16() == 1 && reader.ReadInt32() == 44100
+            && reader.ReadInt32() == 88200 && reader.ReadUInt16() == 2 && reader.ReadUInt16() == 16
+            && reader.ReadUInt32() == 0x61746164 && reader.ReadInt32() == wave.Length - 44 && wave.Length > 44);
+
+        long old = PiperVoice.Reserve();
+        long current = PiperVoice.Reserve();
+        int staleActions = 0;
+        PiperVoice.PlayCurrent(old, () => staleActions++, () => false, () => staleActions++);
+        Check("superseded read cannot start speech", !PiperVoice.IfCurrent(old, () => staleActions++) && staleActions == 0);
+        using var started = new ManualResetEventSlim();
+        using var closed = new ManualResetEventSlim();
+        var voice = new Thread(() => PiperVoice.PlayCurrent(current, started.Set, () => true, closed.Set))
+        { IsBackground = true };
+        voice.Start();
+        bool playing = started.Wait(TimeSpan.FromSeconds(10));
+        long next = PiperVoice.Reserve();
+        bool replacedAfterClose = false;
+        PiperVoice.PlayCurrent(next, () => replacedAfterClose = closed.IsSet, () => false, () => { });
+        Check("stop then replacement closes first playback", playing && voice.Join(10000) && replacedAfterClose);
+
         (double Speed, int Want)[] rates = [(0.5, -10), (1.0, 0), (1.5, 2), (2.0, 5), (2.5, 8), (3.0, 10)];
         foreach ((double speed, int want) in rates)
         {
@@ -440,6 +872,24 @@ internal static class WinReadAloud
                               + (pass ? "" : $" (want {want})"));
         }
 
+        using var ownerStarted = new ManualResetEventSlim();
+        using var releaseOwner = new ManualResetEventSlim();
+        using var ownerClosed = new ManualResetEventSlim();
+        var owner = new Thread(() => PiperVoice.RunCurrent(next, () =>
+        {
+            ownerStarted.Set();
+            releaseOwner.Wait(TimeSpan.FromSeconds(10));
+            ownerClosed.Set();
+        })) { IsBackground = true };
+        owner.Start();
+        bool entered = ownerStarted.Wait(TimeSpan.FromSeconds(10));
+        bool bounded = !PiperVoice.Shutdown(50, () => { });
+        bool admitted = false;
+        PiperVoice.RunCurrent(PiperVoice.Reserve(), () => admitted = true);
+        releaseOwner.Set();
+        bool drained = PiperVoice.Shutdown(10000, () => { });
+        Check("shutdown bounds wait, rejects new work and drains owner cleanup",
+            entered && bounded && !admitted && drained && ownerClosed.IsSet && owner.Join(10000));
         return ok;
     }
 }
@@ -515,15 +965,19 @@ internal static class Native
     public const int WH_MOUSE_LL = 14;
     public const nint WM_MOUSEMOVE = 0x0200;
     public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_ALT = 0x0001;
     public const uint MOD_WIN = 0x0008;
     public const uint MOD_NOREPEAT = 0x4000; // holding the hotkey must not machine-gun reads
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
     public const ushort VK_MENU = 0x12; // Alt
+    public const ushort VK_ALT = 0x12;  // same key, spelled the way it reads
     public const ushort VK_LWIN = 0x5B;
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_C = 0x43;
+    public const ushort VK_LBUTTON = 0x01;
     public const uint VK_S = 0x53;
+    public const int STD_OUTPUT_HANDLE = -11;
 
     public delegate nint HookProc(int code, nint wParam, nint lParam);
 
@@ -562,6 +1016,89 @@ internal static class Native
 
     [DllImport("kernel32.dll")]
     public static extern bool AttachConsole(int processId);
+
+    [DllImport("kernel32.dll")]
+    public static extern bool FreeConsole();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool OpenClipboard(nint hWndNewOwner);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern nint GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("kernel32.dll")]
+    public static extern nint GlobalLock(nint hMem);
+
+    [DllImport("kernel32.dll")]
+    public static extern bool GlobalUnlock(nint hMem);
+
+    [DllImport("kernel32.dll")]
+    public static extern nint GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool ReadConsoleOutputCharacter(
+        nint hConsoleOutput, [Out] char[] lpBuffer, uint nLength, COORD dwReadCoord, out uint lpNumberOfCharsRead);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleSelectionInfo(out CONSOLE_SELECTION_INFO lpConsoleSelectionInfo);
+
+    [DllImport("user32.dll")]
+    public static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern int GetClassName(nint hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    /// <summary>The window class of a handle, e.g. "ConsoleWindowClass".</summary>
+    public static string ClassName(nint hwnd)
+    {
+        if (hwnd == 0)
+        {
+            return "";
+        }
+
+        var sb = new StringBuilder(256);
+        int n = GetClassName(hwnd, sb, sb.Capacity);
+        return n > 0 ? sb.ToString() : "";
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct COORD
+    {
+        public short X;
+        public short Y;
+
+        public COORD(short x, short y)
+        {
+            X = x;
+            Y = y;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SMALL_RECT
+    {
+        public short Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CONSOLE_SELECTION_INFO
+    {
+        public uint dwFlags;
+        public COORD dwSelectionAnchor;
+        public SMALL_RECT srSelection;
+    }
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, INPUT[] inputs, int size);

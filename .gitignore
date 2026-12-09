@@ -3,3 +3,6 @@ obj/
 publish/
 bin-tray/
 obj-tray/
+
+# the offline voice we download on Windows (80 MB of binaries and models, not source)
+piper/
