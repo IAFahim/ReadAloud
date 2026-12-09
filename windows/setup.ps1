@@ -211,5 +211,5 @@ Write-Host "  Settings: $SettingsFile  (tray menu writes speed / wiggle feel)"
 Write-Host '  Wiggle feel: Sensitive / Normal / Firm / Stubborn  (edit WiggleFeel in settings, or tray when available)'
 Write-Host '  Console: the selection is read out of cmd / PowerShell / Windows Terminal without'
 Write-Host '           pressing Ctrl+C there, so a running command is never interrupted.'
-Write-Host '  Problems: powershell -ExecutionPolicy Bypass -File "' + (Join-Path $RepoDir 'doctor.ps1') + '"'
+Write-Host ('  Problems: powershell -ExecutionPolicy Bypass -File "' + (Join-Path $RepoDir 'doctor.ps1') + '"')
 Write-Host ''
