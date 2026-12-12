@@ -67,6 +67,12 @@ internal static class WinReadAloud
             return SelfCheck() ? 0 : 1;
         }
 
+        if (args.Contains("--console-self-check"))
+        {
+            Native.AttachConsole(-1);
+            return ConsoleSelfCheck() ? 0 : 1;
+        }
+
         // --pop: play the wiggle acknowledgement sound and exit (handy for tuning it).
         if (args.Contains("--pop"))
         {
@@ -378,9 +384,6 @@ internal static class WinReadAloud
     private static bool TooSoon(bool wiggle, long now, long? previous, long interval) =>
         wiggle && previous.HasValue && now - previous.Value < interval;
 
-    private static string CaptureClipboard(bool useCopyKey, bool terminal, Func<bool, string> copy, Func<string> clipboard) =>
-        useCopyKey ? copy(terminal) : clipboard();
-
     private static void DoRead(bool wiggle = false, bool waitForSpeech = false)
     {
         if (Interlocked.Exchange(ref readBusy, 1) == 1)
@@ -408,39 +411,12 @@ internal static class WinReadAloud
             ConsoleSelection.Flavor flavor = ConsoleSelection.Classify(cls);
             Log($"read start, foreground={cls} ({flavor})");
 
-            string got;
-            if (flavor == ConsoleSelection.Flavor.None)
+            string? got = ConsoleSelection.Capture(flavor, cfg.WiggleInConsole, cfg.UseCopyKey,
+                () => GetSelection(fg), kind => ConsoleSelection.Read(fg, kind), FastClipboardText);
+            if (got is null)
             {
-                got = CaptureClipboard(cfg.UseCopyKey, false, GetSelection, FastClipboardText);
-                if (!cfg.UseCopyKey)
-                {
-                    Log("no-key mode: read the clipboard as it is");
-                }
-            }
-            else if (flavor == ConsoleSelection.Flavor.Classic)
-            {
-                if (!cfg.WiggleInConsole)
-                {
-                    Log("terminal: skipped (Read in terminal windows is off)");
-                    return; // terminals are off
-                }
-
-                // Read the console's own selection. Never press Ctrl+C here: in cmd/PowerShell
-                // that is SIGINT and it would kill the command the user is running.
-                got = ConsoleSelection.Read(fg, flavor);
-                Log($"console selection: {got.Length} chars");
-            }
-            else
-            {
-                if (!cfg.WiggleInConsole)
-                {
-                    Log("terminal: skipped (Read in terminal windows is off)");
-                    return;
-                }
-
-                // Windows Terminal: Ctrl+Shift+C is its copy shortcut. It does not signal the
-                // running program, so it is safe even while a command is busy.
-                got = CaptureClipboard(cfg.UseCopyKey, true, GetSelection, FastClipboardText);
+                Log("terminal: skipped (Read in terminal windows is off)");
+                return;
             }
 
             text = TextUtil.Clean(got);
@@ -487,12 +463,7 @@ internal static class WinReadAloud
 
     // Windows has no X11-style PRIMARY selection, so the standard trick is to borrow the clipboard:
     // save it, press Ctrl+C at the focused app, read it, put the old contents back.
-    // Known limits, none of them fixable from here:
-    //   - the focused app must actually implement Ctrl+C (a terminal with a different copy key,
-    //     a PDF viewer with copy disabled, most games: nothing comes back)
-    //   - only TEXT is restored. A copied image or file list is lost; that is the price of the trick.
-    //   - if the app fills the clipboard slower than the wait below, the read comes back empty.
-    private static string GetSelection(bool copyKeys = false)
+    private static string GetSelection(nint target)
     {
         // NO Clipboard.Clear() here. Clearing (and then restoring) the clipboard on every wiggle
         // makes every app with a clipboard listener - Explorer, the browser, the editor, the RDP
@@ -503,13 +474,10 @@ internal static class WinReadAloud
         string saved = FastClipboardText();
         uint seq0 = Native.GetClipboardSequenceNumber();
 
-        if (copyKeys)
+        Thread.Sleep(40);
+        if (!Native.SendDesktopCopy(target))
         {
-            SendCtrlShiftC();
-        }
-        else
-        {
-            SendCtrlC();
+            return "";
         }
 
         string got = "";
@@ -632,42 +600,6 @@ internal static class WinReadAloud
         {
             // logging must never break anything
         }
-    }
-
-    private static void SendCtrlShiftC()
-    {
-        // Windows Terminal's copy shortcut. Harmless to a running program (unlike Ctrl+C),
-        // so it is safe to use where a Ctrl+C would interrupt something.
-        Thread.Sleep(40);
-        Native.Key(Native.VK_LWIN, up: true);
-        Native.Key(Native.VK_RWIN, up: true);
-        Native.Key(Native.VK_ALT, up: true);
-        Native.Key(Native.VK_SHIFT, up: true);
-
-        Native.Key(Native.VK_SHIFT, up: false);
-        Native.Key(Native.VK_CONTROL, up: false);
-        Native.Key(Native.VK_C, up: false);
-        Native.Key(Native.VK_C, up: true);
-        Native.Key(Native.VK_CONTROL, up: true);
-        Native.Key(Native.VK_SHIFT, up: true);
-    }
-
-    private static void SendCtrlC()
-    {
-        // Ctrl+Win+S is our own hotkey, so Win is almost certainly still physically down when we get
-        // here — leaving it down turns our Ctrl+C into Win+Ctrl+C (which switches virtual desktops).
-        // UNTESTED: the 40ms grace + the modifier releases below are the classic fix; a real desktop
-        // may want a slightly longer pause.
-        Thread.Sleep(40);
-        Native.Key(Native.VK_LWIN, up: true);
-        Native.Key(Native.VK_RWIN, up: true);
-        Native.Key(Native.VK_MENU, up: true);
-        Native.Key(Native.VK_SHIFT, up: true);
-
-        Native.Key(Native.VK_CONTROL, up: false);
-        Native.Key(Native.VK_C, up: false);
-        Native.Key(Native.VK_C, up: true);
-        Native.Key(Native.VK_CONTROL, up: true);
     }
 
     // ---- mouse wiggle ----
@@ -808,36 +740,27 @@ internal static class WinReadAloud
             ok &= pass;
         }
 
-        Check("console selection layout", Marshal.SizeOf<Native.CONSOLE_SELECTION_INFO>() == 16
-            && Marshal.OffsetOf<Native.CONSOLE_SELECTION_INFO>(nameof(Native.CONSOLE_SELECTION_INFO.dwSelectionAnchor)).ToInt32() == 4
-            && Marshal.OffsetOf<Native.CONSOLE_SELECTION_INFO>(nameof(Native.CONSOLE_SELECTION_INFO.srSelection)).ToInt32() == 8);
-        var selection = new Native.CONSOLE_SELECTION_INFO
-        {
-            dwFlags = 2, dwSelectionAnchor = new Native.COORD(12, 5),
-            srSelection = new Native.SMALL_RECT { Left = 8, Top = 5, Right = 12, Bottom = 5 },
-        };
-        Check("console rectangle", ConsoleSelection.TryBounds(selection, out var rect)
-            && rect.Left == 8 && rect.Right == 12 && rect.Top == 5 && rect.Bottom == 5);
-        selection.srSelection.Top = 4;
-        Check("ambiguous classic multiline skipped", !ConsoleSelection.TryBounds(selection, out _));
-        selection.srSelection.Top = 5;
-        selection.dwFlags = 0;
-        Check("no console selection", !ConsoleSelection.TryBounds(selection, out _));
+        Check("console selection ranges preserve Unicode", ConsoleSelection.JoinSelection(["café 水"]) == "café 水");
+        Check("single-row console selection", ConsoleSelection.JoinSelection(["  abc  "]) == "abc");
+        Check("multiline console selection", ConsoleSelection.JoinSelection(["one\r\ntwo"]) == "one\r\ntwo");
+        Check("no console selection", ConsoleSelection.JoinSelection([]) == ""
+            && ConsoleSelection.JoinSelection([""]) == "");
         Check("wiggle debounce only", TooSoon(true, 5, 3, 10) && !TooSoon(false, 5, 3, 10)
             && !TooSoon(true, 2, null, 10) && !TooSoon(true, 13, 3, 10));
         int copyCalls = 0;
-        string Copy(bool terminal)
+        string Copy()
         {
             copyCalls++;
-            return terminal ? "terminal" : "desktop";
+            return "desktop";
         }
-        string ClipboardText() => "existing";
+        string? Capture(string cls, bool useCopyKey) => ConsoleSelection.Capture(ConsoleSelection.Classify(cls),
+            true, useCopyKey, Copy, _ => "terminal", () => "existing");
         Check("no-copy mode reads clipboard without key injection",
-            CaptureClipboard(false, true, Copy, ClipboardText) == "existing"
-            && CaptureClipboard(false, false, Copy, ClipboardText) == "existing" && copyCalls == 0);
-        Check("enabled copy mode selects the matching shortcut",
-            CaptureClipboard(true, true, Copy, ClipboardText) == "terminal"
-            && CaptureClipboard(true, false, Copy, ClipboardText) == "desktop" && copyCalls == 2);
+            Capture("CASCADIA_HOSTING_WINDOW_CLASS", false) == "existing"
+            && Capture("Notepad", false) == "existing" && copyCalls == 0);
+        Check("enabled copy mode selects the matching capture method",
+            Capture("CASCADIA_HOSTING_WINDOW_CLASS", true) == "terminal"
+            && Capture("Notepad", true) == "desktop" && copyCalls == 1);
         using var wave = PopSound.CreateWave();
         using var reader = new BinaryReader(wave);
         Check("PCM pop framing", reader.ReadUInt32() == 0x46464952 && reader.ReadInt32() == wave.Length - 8
@@ -890,6 +813,66 @@ internal static class WinReadAloud
         bool drained = PiperVoice.Shutdown(10000, () => { });
         Check("shutdown bounds wait, rejects new work and drains owner cleanup",
             entered && bounded && !admitted && drained && ownerClosed.IsSet && owner.Join(10000));
+        return ok;
+    }
+
+    private static bool ConsoleSelfCheck()
+    {
+        bool ok = true;
+
+        void Check(string name, bool pass)
+        {
+            Console.WriteLine($"{(pass ? "PASS" : "FAIL")} {name}");
+            ok &= pass;
+        }
+
+        const string classic = "ConsoleWindowClass";
+        const string terminal = "CASCADIA_HOSTING_WINDOW_CLASS";
+        var calls = new List<string>();
+
+        string Record(string call, string result)
+        {
+            calls.Add(call);
+            return result;
+        }
+
+        bool Captures(string cls, bool enabled, bool useCopyKey, string? expected, params string[] expectedCalls)
+        {
+            calls.Clear();
+            string? result = ConsoleSelection.Capture(ConsoleSelection.Classify(cls), enabled, useCopyKey,
+                () => Record("desktop copy", "desktop"),
+                flavor => Record(flavor.ToString(), flavor == ConsoleSelection.Flavor.Classic ? "classic text" : ""),
+                () => Record("clipboard", "saved"));
+            return result == expected && calls.SequenceEqual(expectedCalls);
+        }
+
+        Check("classic console reads its text provider in either copy mode",
+            Captures(classic, true, true, "classic text", "Classic")
+            && Captures(classic, true, false, "classic text", "Classic"));
+        Check("Terminal with an empty selection uses only its text provider",
+            Captures(terminal, true, true, "", "Terminal") && Captures("WindowsTerminal", true, true, "", "Terminal"));
+        Check("disabled terminal reading bypasses all capture methods",
+            Captures(classic, false, true, null) && Captures(terminal, false, false, null));
+        Check("ordinary windows keep their configured clipboard behavior",
+            Captures("Notepad", false, true, "desktop", "desktop copy")
+            && Captures("Notepad", false, false, "saved", "clipboard"));
+        Check("a missing class cannot trigger a copy key", Captures("", true, true, ""));
+        Check("copy guard blocks a focus change and console classes",
+            ConsoleSelection.CanCopyDesktop(1, 1, "Notepad")
+            && !ConsoleSelection.CanCopyDesktop(1, 2, "Notepad")
+            && !ConsoleSelection.CanCopyDesktop(1, 1, "")
+            && !ConsoleSelection.CanCopyDesktop(1, 1, "consolewindowclass")
+            && !ConsoleSelection.CanCopyDesktop(1, 1, "PseudoConsoleWindow")
+            && !ConsoleSelection.CanCopyDesktop(1, 1, terminal)
+            && !ConsoleSelection.CanCopyDesktop(1, 1, "WindowsTerminal"));
+        Check("Terminal chooses the focused pane or the sole visible pane",
+            ConsoleSelection.ChoosePane(3, i => i == 1) == 1
+            && ConsoleSelection.ChoosePane(1, _ => false) == 0);
+        Check("Terminal skips absent or ambiguous panes",
+            ConsoleSelection.ChoosePane(0, _ => false) == -1
+            && ConsoleSelection.ChoosePane(2, _ => false) == -1);
+        Check("multiple selection ranges are separated and empty ranges are ignored",
+            ConsoleSelection.JoinSelection(["first", "", "second"]) == "first" + Environment.NewLine + "second");
         return ok;
     }
 }
@@ -970,31 +953,33 @@ internal static class Native
     public const uint MOD_NOREPEAT = 0x4000; // holding the hotkey must not machine-gun reads
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
-    public const ushort VK_MENU = 0x12; // Alt
-    public const ushort VK_ALT = 0x12;  // same key, spelled the way it reads
+    public const ushort VK_MENU = 0x12;
     public const ushort VK_LWIN = 0x5B;
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_C = 0x43;
     public const ushort VK_LBUTTON = 0x01;
     public const uint VK_S = 0x53;
-    public const int STD_OUTPUT_HANDLE = -11;
-
     public delegate nint HookProc(int code, nint wParam, nint lParam);
 
-    public static void Key(ushort vk, bool up)
+    public static bool SendDesktopCopy(nint target)
     {
-        INPUT input = default;
-        input.type = 1; // INPUT_KEYBOARD
-        input.ki = new KEYBDINPUT
-        {
-            wVk = vk,
-            wScan = 0,
-            dwFlags = up ? 2u : 0u, // KEYEVENTF_KEYUP
-            time = 0,
-            dwExtraInfo = 0,
-        };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        INPUT[] inputs =
+        [
+            Key(VK_LWIN, up: true), Key(VK_RWIN, up: true), Key(VK_MENU, up: true), Key(VK_SHIFT, up: true),
+            Key(VK_CONTROL, up: false), Key(VK_C, up: false), Key(VK_C, up: true), Key(VK_CONTROL, up: true),
+        ];
+        int size = Marshal.SizeOf<INPUT>();
+        nint foreground = GetForegroundWindow();
+        return ConsoleSelection.CanCopyDesktop(target, foreground, ClassName(foreground))
+            && GetForegroundWindow() == target
+            && SendInput((uint)inputs.Length, inputs, size) == inputs.Length;
     }
+
+    private static INPUT Key(ushort vk, bool up) => new()
+    {
+        type = 1,
+        ki = new KEYBDINPUT { wVk = vk, dwFlags = up ? 2u : 0u },
+    };
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool RegisterHotKey(nint hWnd, int id, uint fsModifiers, uint vk);
@@ -1038,24 +1023,11 @@ internal static class Native
     [DllImport("kernel32.dll")]
     public static extern bool GlobalUnlock(nint hMem);
 
-    [DllImport("kernel32.dll")]
-    public static extern nint GetStdHandle(int nStdHandle);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern bool ReadConsoleOutputCharacter(
-        nint hConsoleOutput, [Out] char[] lpBuffer, uint nLength, COORD dwReadCoord, out uint lpNumberOfCharsRead);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool GetConsoleSelectionInfo(out CONSOLE_SELECTION_INFO lpConsoleSelectionInfo);
-
     [DllImport("user32.dll")]
     public static extern nint GetForegroundWindow();
 
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
-
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern int GetClassName(nint hWnd, StringBuilder lpClassName, int nMaxCount);
@@ -1071,33 +1043,6 @@ internal static class Native
         var sb = new StringBuilder(256);
         int n = GetClassName(hwnd, sb, sb.Capacity);
         return n > 0 ? sb.ToString() : "";
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct COORD
-    {
-        public short X;
-        public short Y;
-
-        public COORD(short x, short y)
-        {
-            X = x;
-            Y = y;
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct SMALL_RECT
-    {
-        public short Left, Top, Right, Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct CONSOLE_SELECTION_INFO
-    {
-        public uint dwFlags;
-        public COORD dwSelectionAnchor;
-        public SMALL_RECT srSelection;
     }
 
     [DllImport("user32.dll", SetLastError = true)]

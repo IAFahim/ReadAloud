@@ -74,25 +74,20 @@ A speaker icon sits near the clock. Right click it for:
 
 ## Reading in the command line
 
-Windows has no X11-style PRIMARY selection, so the text has to be copied out of the focused
-window before it can be read. The usual trick is "press Ctrl+C in the focused app and read the
-clipboard", and in a console that is **SIGINT** — it interrupts the command you are running and
-copies nothing. So ReadAloud does not do that in a terminal:
+ReadAloud reads selected text from the console's Windows accessibility provider. This avoids
+sending copy shortcuts that can interrupt the running command.
 
-- **cmd.exe / PowerShell in a classic console window**: a single-row selection is read out of
-  the console buffer. Multiline selection is skipped because the console does not tell this
-  path whether the span is rectangular or continuous. No key is sent to a classic console.
-- **Windows Terminal**: with copy-key mode on, ReadAloud uses `Ctrl+Shift+C`, which does not
-  interrupt the running command. With copy-key mode off, it reads the existing clipboard and
-  sends no key.
+- In **cmd.exe or PowerShell in a classic console window**, ReadAloud reads the console text area.
+- In **Windows Terminal**, ReadAloud reads the active terminal pane. With **Press Ctrl+C to copy**
+  turned off, Windows Terminal uses the existing clipboard instead.
 
 Turn the whole thing off with **Wiggle → Read in terminal windows**.
 
 ## Pressing no keys at all
 
-**Wiggle → Press Ctrl+C to copy** (on by default). With it off, ReadAloud never sends a
-keystroke to your window: it reads whatever is in the clipboard. Copy the text yourself
-(`Ctrl+C`), then wiggle. Useful if you work in apps that react badly to injected keys.
+Turn off **Wiggle → Press Ctrl+C to copy** to read from the clipboard in ordinary apps and in
+Windows Terminal. Copy the text yourself, then wiggle or press the ReadAloud hotkey. Classic
+console windows always read their selection directly.
 
 ## Where the settings live
 
@@ -112,6 +107,7 @@ To mute Claude replies without opening the menu, create an empty file at
 | Switch | What it does |
 |---|---|
 | `ReadAloud.exe --self-check` | prints one PASS/FAIL line per logic case, exits 0 when all pass |
+| `ReadAloud.exe --console-self-check` | checks console capture routing without interacting with desktop windows |
 | `ReadAloud.exe --say "text"` | speaks that text once and exits (good for testing the voice) |
 | `ReadAloud.exe --read` | reads the supported selection once, waits for speech, then exits |
 | `ReadAloud.exe --pop` | plays the wiggle pop sound once and exits |
@@ -129,10 +125,9 @@ speaks a test sentence.
 
 Things that are worth knowing:
 
-1. **Reading the selection.** Windows has no separate selection buffer, so the program saves
-   your clipboard, sends Ctrl+C to the focused app, reads the clipboard and puts the old text
-   back. If an app does not answer Ctrl+C, nothing is read. A copied image or file list is not
-   restored, only text.
+1. **Reading the selection.** In ordinary apps, the program saves the clipboard text, sends
+   Ctrl+C to the focused app, reads the clipboard and puts the old text back. If an app does not
+   answer Ctrl+C, nothing is read. Only clipboard text is restored.
 2. **The hotkey.** If something else already owns Ctrl+Win+S, the app falls back to Ctrl+Alt+S.
 3. **The speed mapping.** Speed one point zero to three point zero is mapped onto the voice rate
    of minus ten to plus ten by a straight line. The steps are not exactly proportional, so two
