@@ -74,14 +74,19 @@ A speaker icon sits near the clock. Right click it for:
 
 ## Reading in the command line
 
-ReadAloud reads selected text from the console's Windows accessibility provider. This avoids
-sending copy shortcuts that can interrupt the running command.
+For the following terminals, ReadAloud reads the selection or clipboard without sending
+copy shortcuts that can interrupt a running command.
 
 - In **cmd.exe or PowerShell in a classic console window**, ReadAloud reads the console text area.
 - In **Windows Terminal**, ReadAloud reads the active terminal pane. With **Press Ctrl+C to copy**
   turned off, Windows Terminal uses the existing clipboard instead.
+- In **Git Bash (mintty), ConEmu and Cmder**, ReadAloud uses the existing clipboard in either
+  copy mode. Copy the selection first if your terminal does not copy it automatically.
 
 Turn the whole thing off with **Wiggle → Read in terminal windows**.
+
+Terminals embedded in other apps, including VS Code, can still receive Ctrl+C when
+**Press Ctrl+C to copy** is on. Turn it off to read from the clipboard in those apps.
 
 ## Pressing no keys at all
 

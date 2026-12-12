@@ -12,6 +12,7 @@ internal static class ConsoleSelection
         Desktop,
         Classic,
         Terminal,
+        ClipboardTerminal,
     }
 
     public static Flavor Classify(string className)
@@ -33,20 +34,28 @@ internal static class ConsoleSelection
             return Flavor.Terminal;
         }
 
+        if (className.Equals("mintty", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("VirtualConsoleClass", StringComparison.OrdinalIgnoreCase))
+        {
+            return Flavor.ClipboardTerminal;
+        }
+
         return Flavor.Desktop;
     }
 
     public static string? Capture(Flavor flavor, bool readInConsole, bool useCopyKey,
         Func<string> copyDesktop, Func<Flavor, string> readConsole, Func<string> readClipboard)
     {
-        if (flavor is Flavor.Classic or Flavor.Terminal)
+        if (flavor is Flavor.Classic or Flavor.Terminal or Flavor.ClipboardTerminal)
         {
             if (!readInConsole)
             {
                 return null;
             }
 
-            return flavor == Flavor.Terminal && !useCopyKey ? readClipboard() : readConsole(flavor);
+            return flavor == Flavor.ClipboardTerminal || (flavor == Flavor.Terminal && !useCopyKey)
+                ? readClipboard()
+                : readConsole(flavor);
         }
 
         if (!useCopyKey)

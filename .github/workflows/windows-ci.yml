@@ -117,7 +117,7 @@ jobs:
           dotnet publish windows/ReadAloud.Windows.csproj -c Release -o $out -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "Publish failed: $LASTEXITCODE" }
           $exe = Join-Path $out ReadAloud.exe
-          $checks = [ordered]@{ 'self-check' = 23; 'console-self-check' = 9 }
+          $checks = [ordered]@{ 'self-check' = 23; 'console-self-check' = 11 }
           foreach ($check in $checks.Keys) {
             $stdout = Join-Path $out "$check.stdout"
             $stderr = Join-Path $out "$check.stderr"

@@ -857,6 +857,14 @@ internal static class WinReadAloud
             Captures("Notepad", false, true, "desktop", "desktop copy")
             && Captures("Notepad", false, false, "saved", "clipboard"));
         Check("a missing class cannot trigger a copy key", Captures("", true, true, ""));
+        foreach (string cls in new[] { "mintty", "VirtualConsoleClass" })
+        {
+            Check($"{cls} reads the clipboard without injecting keys",
+                Captures(cls, true, true, "saved", "clipboard")
+                && Captures(cls, true, false, "saved", "clipboard")
+                && Captures(cls, false, true, null)
+                && !ConsoleSelection.CanCopyDesktop(1, 1, cls.ToUpperInvariant()));
+        }
         Check("copy guard blocks a focus change and console classes",
             ConsoleSelection.CanCopyDesktop(1, 1, "Notepad")
             && !ConsoleSelection.CanCopyDesktop(1, 2, "Notepad")
