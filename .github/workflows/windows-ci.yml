@@ -109,7 +109,7 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $root -Recurse -Force
           }
-      - name: Publish and run headless self-check
+      - name: Publish and run headless self-checks
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -117,12 +117,15 @@ jobs:
           dotnet publish windows/ReadAloud.Windows.csproj -c Release -o $out -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "Publish failed: $LASTEXITCODE" }
           $exe = Join-Path $out ReadAloud.exe
-          $stdout = Join-Path $out self-check.stdout
-          $stderr = Join-Path $out self-check.stderr
-          $result = Start-Process -FilePath $exe -ArgumentList '--self-check' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-          $lines = @(Get-Content -LiteralPath $stdout)
-          $lines | Write-Output
-          if ($result.ExitCode -ne 0 -or @($lines -match '^PASS ').Count -ne 23 -or @($lines -match '^FAIL ').Count -ne 0) {
-            Get-Content -LiteralPath $stderr | Write-Output
-            throw "Self-check did not produce the expected passing receipt (exit $($result.ExitCode))."
+          $checks = [ordered]@{ 'self-check' = 23; 'console-self-check' = 9 }
+          foreach ($check in $checks.Keys) {
+            $stdout = Join-Path $out "$check.stdout"
+            $stderr = Join-Path $out "$check.stderr"
+            $result = Start-Process -FilePath $exe -ArgumentList "--$check" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $lines = @(Get-Content -LiteralPath $stdout)
+            $lines | Write-Output
+            if ($result.ExitCode -ne 0 -or @($lines -match '^PASS ').Count -ne $checks[$check] -or @($lines -match '^FAIL ').Count -ne 0) {
+              Get-Content -LiteralPath $stderr | Write-Output
+              throw "Check '$check' did not produce the expected passing receipt (exit $($result.ExitCode))."
+            }
           }
