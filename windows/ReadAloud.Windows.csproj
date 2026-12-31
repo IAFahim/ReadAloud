@@ -5,6 +5,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <!-- NotifyIcon (tray), Clipboard (selection capture), NativeWindow (hotkey message loop) -->
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <InvariantGlobalization>true</InvariantGlobalization>
     <AssemblyName>ReadAloud</AssemblyName>
