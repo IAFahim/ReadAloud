@@ -1,5 +1,9 @@
 # ReadAloud — upgrade ideas (ranked)
 
+**Rule since 2027-01-01: everything runs locally.** The voice is Mesm-TTS through needle-cs, in
+this process. Read "Piper", "espeak" and "speech-dispatcher" below as that voice, and use Whistle
+from needle-cs for speech-to-text (idea 9).
+
 Brainstormed by an Opus 5 agent, 2026-07-27. Build order: 1, 2, 3 first; 4 is a
 three-hour tax cut that makes everything better.
 

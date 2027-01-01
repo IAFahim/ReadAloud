@@ -1,9 +1,9 @@
 #!/bin/bash
-# ReadAloud one-line install (Linux / Ubuntu GNOME):
+# ReadAloud one-line install (Linux: Omarchy/Arch, Ubuntu):
 #   bash <(curl -fsSL https://raw.githubusercontent.com/IAFahim/ReadAloud/master/setup.sh)
 #
 # Installs deps, .NET 10, the app, shortcut, tray, autostart, wiggle permission.
-# Safe to re-run. Skip the ~40 MB Inflect model with: READALOUD_SKIP_INFLECT=1 bash …
+# Safe to re-run.
 set -euo pipefail
 
 REPO=https://github.com/IAFahim/ReadAloud
@@ -26,12 +26,10 @@ need=""
 have() { command -v "$1" >/dev/null 2>&1; }
 have git      || need="$need git"
 have ffplay   || need="$need ffmpeg"
-have spd-say  || need="$need speech-dispatcher"
 have xclip    || need="$need xclip"
 have wl-paste || need="$need wl-clipboard"
 have curl     || need="$need curl"
 have notify-send || need="$need libnotify-bin"
-have python3  || need="$need python3"
 # gsettings is part of glib2 / libglib2.0-bin on Debian
 have gsettings || need="$need libglib2.0-bin"
 
@@ -47,7 +45,6 @@ if [[ -n "${need// }" ]]; then
     # shellcheck disable=SC2086
     for p in $need; do
       case "$p" in
-        speech-dispatcher) pkgs="$pkgs speech-dispatcher" ;;
         libnotify-bin)     pkgs="$pkgs libnotify" ;;
         libglib2.0-bin)    pkgs="$pkgs glib2" ;;
         *)                 pkgs="$pkgs $p" ;;
@@ -79,24 +76,6 @@ else
 fi
 have dotnet || { echo "dotnet still missing after install" >&2; exit 1; }
 
-echo "==> uv (Inflect python toolchain)"
-if ! have uv; then
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  export PATH="$HOME/.local/bin:$PATH"
-fi
-have uv && echo "  $(command -v uv)" || echo "  warn: uv missing — Inflect install may fail"
-
-echo "==> Hugging Face CLI (model download)"
-if ! have hf && ! have huggingface-cli; then
-  uv tool install huggingface_hub || true
-  export PATH="$HOME/.local/bin:$PATH"
-fi
-if have hf || have huggingface-cli; then
-  echo "  ok"
-else
-  echo "  warn: hf CLI missing — Inflect download may need a manual: uv tool install huggingface_hub"
-fi
-
 echo "==> repo → $DIR"
 if [[ ! -d "$DIR/.git" ]]; then
   git clone "$REPO" "$DIR"
@@ -120,7 +99,7 @@ else
 fi
 
 echo
-echo "Boom. Select text and press Ctrl+Super+S — or wiggle the mouse."
-echo "  Top-bar icon → Speed / Engine / Wiggle feel (Sensitive · Normal · Firm · Stubborn)"
-echo "  Engines: Google / Inflect (local neural) / Offline"
-echo "  Check:   $DIR/publish/ReadAloud --engine-check"
+echo "Boom. Select text and press Ctrl+Super+S (Omarchy: Super+Ctrl+M) — or wiggle the mouse."
+echo "  Top-bar icon → Speed / Voice / Wiggle feel (Sensitive · Normal · Firm · Stubborn)"
+echo "  Voice:   Heart, made on this computer. Nothing you read is sent anywhere."
+echo "  Check:   $DIR/publish/ReadAloud --check"

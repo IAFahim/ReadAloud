@@ -1,6 +1,6 @@
 // ReadAloud for Windows — the same tool as the Linux original, with every native part swapped:
 //
-//   speech    System.Speech (SAPI, offline, ships with Windows)  <- Google Translate TTS + ffplay / spd-say
+//   speech    System.Speech (SAPI, offline, ships with Windows)  <- Mesm-TTS from needle-cs + ffplay
 //   selection preserve clipboard -> SendInput Ctrl+C -> read      <- wl-paste/xclip PRIMARY selection
 //   hotkey    RegisterHotKey Ctrl+Win+S                           <- a GNOME custom keybinding
 //   wiggle    WH_MOUSE_LL hook -> the SHARED WiggleDetector       <- /dev/input evdev reader
@@ -253,7 +253,7 @@ internal static class WinReadAloud
     // ---- speaking ----
 
     // Settings.Speed is a tempo multiplier (0.5 .. 3.0); SAPI wants Rate -10 .. 10, 0 = natural.
-    // Straight lerp either side of 1.0, the same shape as the Linux spd-say mapping.
+    // Straight lerp either side of 1.0.
     // UNTESTED: SAPI's rate steps are roughly geometric, so 2.5x lands "about" at Rate 8 rather
     // than exactly 2.5x. Tune the presets by ear; the mapping is deliberately simple.
     internal static int RateFor(double speed) => (int)Math.Round(Math.Clamp(

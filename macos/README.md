@@ -82,7 +82,7 @@ Set `MuteClaude` to true to silence the Claude reading, or just
 `touch ~/.claude/tts-off` and `rm` it later.
 
 The other settings in that file are Linux only and are ignored here. Those are
-Engine, Pitch, GoogleLang, SpdRate, the Wiggle ones, and Shortcut.
+Voice, Pitch, the Wiggle ones, and Shortcut.
 
 ## Commands
 
