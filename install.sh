@@ -130,6 +130,7 @@ fi
 
 # restart tray
 echo "==> tray"
+"$BIN" --stop  # an old reader must not keep talking after an update
 pkill -f 'ReadAloud --tray' || true
 sleep 0.5
 
