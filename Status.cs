@@ -1,7 +1,7 @@
 // Live "what is ReadAloud doing right now" surface.
 //
 // Speaker process writes it; tray menu reads it on open; notify-send -r keeps one
-// replacing toast so long Inflect loads / multi-chunk synth don't look frozen.
+// replacing toast so long reads don't look frozen.
 
 using System.Globalization;
 
@@ -73,7 +73,7 @@ static class SpeakStatus
         Set("alert", detail, expireMs);
     }
 
-    // tray / --engine-check: "idle" or the current detail if still fresh (< 3 min)
+    // tray / --check: "idle" or the current detail if still fresh (< 3 min)
     public static string CurrentDetail()
     {
         try

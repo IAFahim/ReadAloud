@@ -10,15 +10,14 @@ using System.Text.RegularExpressions;
 //   ReadAloud --stdin        speak text piped in
 //   ReadAloud --claude-hook  Claude Code Stop hook mode: reads the hook JSON on stdin,
 //                            finds the transcript, speaks Claude's last reply
-//   ReadAloud --print-filter [speed [pitch]]   dev check: print the ffplay -af chain
-//   ReadAloud --install-inflect                download Inflect model + python env
-//   ReadAloud --set-heygen-key [key]           save the HeyGen API key into settings.json
-//   ReadAloud --set-mimo-key [key]             save the MiMo API key into settings.json
-//   ReadAloud --engine-check                   which voices are ready right now
+//   ReadAloud --wav file     speak stdin into a WAV file instead of the speakers
+//   ReadAloud --check        is everything ready? times the voice too
+//   ReadAloud --init-settings  create or tidy settings.json, print the shortcut
+//   ReadAloud --self-check   logic tests, no sound
 //   select nothing + run = stop talking
 //   touch ~/.claude/tts-off  = mute the Claude hook (rm the file to unmute)
 //
-// Knobs (speed, pitch, engine, language, MuteClaude) live in ~/.config/readaloud/settings.json —
+// Knobs (speed, pitch, voice, MuteClaude) live in ~/.config/readaloud/settings.json —
 // see Settings.cs. The tray writes it, every run reads it fresh.
 
 if (args.Contains("--tray"))
@@ -35,93 +34,57 @@ if (args.Contains("--stop"))
     return;
 }
 
-if (args.Contains("--wiggle-test"))
+if (args.Contains("--self-check"))
 {
-    Environment.Exit(WiggleDetector.SelfCheck() ? 0 : 1);
+    Environment.Exit(SelfCheck.Run() ? 0 : 1);
 }
 
-if (args.Contains("--install-inflect"))
+var settings = Settings.Load();
+
+if (args.Contains("--init-settings"))
 {
-    Console.WriteLine("Installing Inflect voice…");
-    bool ok = InflectEngine.EnsureReady();
-    Console.WriteLine(ok ? "Inflect ready at " + InflectEngine.ModelDir : "Inflect install failed (see messages above).");
-    Environment.Exit(ok ? 0 : 1);
-}
-
-if (args.Contains("--set-mimo-key") || args.Contains("--set-heygen-key"))
-{
-    // tray → Engine → "Set … API key…" opens this in a terminal; scripts can pass the key as an arg
-    bool heygen = args.Contains("--set-heygen-key");
-    string flag = heygen ? "--set-heygen-key" : "--set-mimo-key";
-    int at = Array.IndexOf(args, flag);
-    string? key = at + 1 < args.Length && !args[at + 1].StartsWith("--") ? args[at + 1].Trim() : null;
-    if (string.IsNullOrWhiteSpace(key))
-    {
-        Console.Write($"{(heygen ? "HeyGen" : "MiMo")} API key (saved plain-text to {Settings.FilePath}): ");
-        key = Console.ReadLine()?.Trim();
-    }
-
-    if (string.IsNullOrWhiteSpace(key))
-    {
-        Console.WriteLine("No key entered — nothing changed.");
-        Environment.Exit(1);
-    }
-
-    Settings keySettings = Settings.Load();
-    if (heygen)
-    {
-        keySettings.HeygenApiKey = key;
-    }
-    else
-    {
-        keySettings.MimoApiKey = key;
-    }
-
-    keySettings.Save();
-    Console.WriteLine($"{(heygen ? "HeyGen" : "MiMo")} key saved. Press Enter to close…");
-    Console.ReadLine();
+    settings.Save();
+    Console.WriteLine(settings.Shortcut);
     return;
 }
 
-if (args.Contains("--engine-check"))
+if (args.Contains("--check"))
 {
-    Settings check = Settings.Load();
-    Console.WriteLine("heygen:  " + (HeygenEngine.HasKey(check)
-        ? "online — free turbo through Nov 30, key ok" + (EngineHealth.CoolingDown("heygen") ? " [cooling: recent failures]" : "")
-        : "no API key (HEYGEN_API_KEY env or HeygenApiKey in settings.json)"));
-    Console.WriteLine("mimo:    " + (MimoEngine.HasKey(check)
-        ? "online — free beta TTS, key ok" + (EngineHealth.CoolingDown("mimo") ? " [cooling: recent failures]" : "")
-        : "no API key (MIMO_API_KEY env or MimoApiKey in settings.json)"));
-    Console.WriteLine("google:  online (needs internet at speak time)");
-    Console.WriteLine("inflect: " + InflectEngine.StatusLine()
-                      + "  (" + InflectEngine.ModelDir + ")");
-    Console.WriteLine("spd:     " + (HasCmd("spd-say") ? "ready" : "missing"));
-    Console.WriteLine("ffplay:  " + (HasCmd("ffplay") ? "ready" : "missing"));
-    Console.WriteLine("uv:      " + (HasCmd("uv") ? "ready" : "missing"));
-    Console.WriteLine("hf:      " + (HasCmd("hf") || HasCmd("huggingface-cli") ? "ready" : "missing"));
+    bool ready = LocalVoice.Installed(settings) && Sh.Has("ffplay");
+    Console.WriteLine("voice:   " + LocalVoice.StatusLine(settings) + "  (" + LocalVoice.Dir + ")");
+    Console.WriteLine("ffplay:  " + (Sh.Has("ffplay") ? "ready" : "missing"));
+    if (LocalVoice.Installed(settings))
+    {
+        string probe = Path.GetTempFileName();
+        var clock = Stopwatch.StartNew();
+        double seconds = LocalVoice.Write("Every word is spoken on this computer.", probe, settings);
+        Console.WriteLine($"speed:   {seconds:0.0} s of speech made in {clock.ElapsedMilliseconds} ms, loading included");
+        File.Delete(probe);
+    }
+
     string live = SpeakStatus.CurrentDetail();
     if (live.Length > 0)
     {
         Console.WriteLine("live:    " + live);
     }
+
+    Environment.Exit(ready ? 0 : 1);
+}
+
+if (args.Contains("--wav"))
+{
+    int at = Array.IndexOf(args, "--wav");
+    if (at + 1 >= args.Length)
+    {
+        Console.Error.WriteLine("usage: ReadAloud --wav out.wav < text");
+        Environment.Exit(2);
+    }
+
+    double length = LocalVoice.Write(Clean(Console.In.ReadToEnd()), args[at + 1], settings);
+    Console.WriteLine($"{length:0.0} s of speech in {args[at + 1]}");
     return;
 }
 
-if (args.Contains("--print-filter"))
-{
-    int at = Array.IndexOf(args, "--print-filter");
-    if (at + 1 < args.Length)
-    {
-        double sp = double.Parse(args[at + 1], CultureInfo.InvariantCulture);
-        double pt = at + 2 < args.Length ? double.Parse(args[at + 2], CultureInfo.InvariantCulture) : 1.0;
-        Console.WriteLine(GoogleEngine.Filter(sp, pt));
-        return;
-    }
-
-    Environment.Exit(GoogleEngine.SelfCheck() ? 0 : 1);
-}
-
-var settings = Settings.Load();
 string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 bool isHook = args.Contains("--claude-hook");
 bool isWiggle = args.Contains("--wiggle"); // coarse gesture: may stop, may read, never surprises
@@ -170,63 +133,7 @@ if (string.IsNullOrWhiteSpace(text))
 RememberLastRead(text);
 File.WriteAllText(PidFile(), $"{Environment.ProcessId} {(isHook ? "hook" : "manual")}");
 
-ISpeechEngine engine = settings.Engine switch
-{
-    "heygen" => new HeygenEngine(),
-    "inflect" => new InflectEngine(),
-    "mimo" => new MimoEngine(),
-    "spd" => new SpdEngine(),
-    _ => new GoogleEngine(),
-};
-if (Hybrid.UsesLeadIn(engine))
-{
-    // slow-start engine: open instantly with the lead-in, hand over mid-read (see Hybrid).
-    // If BOTH engines die there is nothing left worth retrying — straight to the robot.
-    if (!Hybrid.Speak(engine, text, settings))
-    {
-        SpeakStatus.Alert("Online voices failed — using offline voice");
-        new SpdEngine().Speak(text, settings);
-    }
-}
-else if (!engine.Speak(text, settings))
-{
-    // primary went quiet: prefer google (nice) then the offline robot — and say so
-    string primary = settings.Engine;
-    if (engine is not GoogleEngine)
-    {
-        SpeakStatus.Alert($"{primary} failed — trying Google…");
-        if (!new GoogleEngine().Speak(text, settings))
-        {
-            SpeakStatus.Alert("Google failed — using offline voice");
-            new SpdEngine().Speak(text, settings);
-        }
-    }
-    else
-    {
-        SpeakStatus.Alert("Google failed — using offline voice");
-        new SpdEngine().Speak(text, settings);
-    }
-}
-
-static bool HasCmd(string cmd)
-{
-    try
-    {
-        var psi = new ProcessStartInfo("bash", $"-lc \"command -v {cmd}\"")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        using var p = Process.Start(psi)!;
-        string o = p.StandardOutput.ReadToEnd();
-        p.WaitForExit();
-        return p.ExitCode == 0 && o.Trim().Length > 0;
-    }
-    catch (Exception)
-    {
-        return false;
-    }
-}
+Environment.ExitCode = LocalVoice.Speak(text, settings) ? 0 : 1;
 
 static string PidFile() => Path.Combine(Path.GetTempPath(), "readaloud.pid");
 
@@ -313,8 +220,6 @@ static void StopPrevious(bool isHook)
     {
         // no previous instance, already dead, or pid was reused by something else
     }
-
-    Sh.Run("spd-say", "-C"); // also cancel anything queued on the offline engine
 }
 
 // Claude Code hook JSON -> transcript path -> last assistant message text

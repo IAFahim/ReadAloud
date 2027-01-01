@@ -24,7 +24,7 @@ static class Tray
 
     // One flat menu table. Id 0 is the invisible root; parents are implied by Parent.
     // On = is it ticked right now (read fresh from cfg), Click = what pressing it does.
-    // LiveLabel refreshes every AboutToShow so long Inflect loads / multi-chunk synth show up.
+    // LiveLabel refreshes every AboutToShow so the progress of a long read shows up.
     sealed record Node(
         int Id, int Parent, string Label, string Toggle = "",
         Func<bool>? On = null, Action? Click = null, Func<string>? LiveLabel = null);
@@ -45,87 +45,13 @@ static class Tray
                     return "● " + live;
                 }
 
-                return cfg.Engine switch
-                {
-                    "heygen" => "○ " + (HeygenEngine.HasKey(cfg) ? "HeyGen voice (online)" : "HeyGen voice — no API key!"),
-                    "mimo" => "○ " + (MimoEngine.HasKey(cfg) ? "MiMo voice (online)" : "MiMo voice — no API key!"),
-                    "inflect" => "○ " + InflectEngine.StatusLine(),
-                    "spd" => "○ Offline voice",
-                    _ => "○ Google voice (online)",
-                };
+                return "○ " + LocalVoice.StatusLine(cfg);
             }),
             new(3, 0, "Speed"),
             new(8, 0, "Pitch"),
-            new(4, 0, "Engine"),
-            new(40, 4, "HeyGen voice", "radio", () => cfg.Engine == "heygen", () => Edit(s => s.Engine = "heygen")),
-            new(41, 4, "MiMo voice", "radio", () => cfg.Engine == "mimo", () => Edit(s => s.Engine = "mimo")),
-            new(42, 4, "Google voice", "radio", () => cfg.Engine == "google", () => Edit(s => s.Engine = "google")),
-            new(43, 4, "Inflect voice", "radio", () => cfg.Engine == "inflect", () => Edit(s =>
-            {
-                s.Engine = "inflect";
-                // first pick: pull model + warm the worker in the background
-                _ = Task.Run(() =>
-                {
-                    SpeakStatus.Set("load", "Inflect · preparing…", 30_000);
-                    if (InflectEngine.EnsureReady())
-                    {
-                        InflectEngine.EnsureWorker();
-                    }
-                });
-            })),
-            new(44, 4, "Offline voice", "radio", () => cfg.Engine == "spd", () => Edit(s => s.Engine = "spd")),
-            new(45, 4, "Set HeyGen API key…", Click: () =>
-            {
-                if (Environment.ProcessPath is string bin)
-                {
-                    StartInTerminal(bin, "--set-heygen-key");
-                }
-            }),
-            new(46, 4, "Set MiMo API key…", Click: () =>
-            {
-                if (Environment.ProcessPath is string bin)
-                {
-                    StartInTerminal(bin, "--set-mimo-key");
-                }
-            }),
-            new(9, 0, "Inflect"),
-            new(91, 9, "Install / update", Click: () => _ = Task.Run(() =>
-            {
-                SpeakStatus.Set("load", "Inflect · install / update…", 60_000);
-                bool ok = InflectEngine.EnsureReady() && InflectEngine.EnsureWorker();
-                if (ok)
-                {
-                    SpeakStatus.Set("ready", "Inflect ready (warm)", 4_000);
-                }
-                else
-                {
-                    SpeakStatus.Alert("Inflect install failed — see notification");
-                }
-            })),
-            new(92, 9, "Warm up now", Click: () => _ = Task.Run(() =>
-            {
-                SpeakStatus.Set("load", "Inflect · warming worker…", 60_000);
-                if (InflectEngine.EnsureReady() && InflectEngine.EnsureWorker())
-                {
-                    SpeakStatus.Set("ready", "Inflect ready (warm)", 3_000);
-                }
-                else
-                {
-                    SpeakStatus.Alert("Inflect warm-up failed");
-                }
-            })),
-            new(93, 9, "Stop worker", Click: () =>
-            {
-                InflectEngine.StopWorker();
-                SpeakStatus.Set("ready", "Inflect worker stopped", 3_000);
-            }),
-            // variation: lower = steadier delivery
-            new(94, 9, "Steady", "radio", () => Math.Abs(cfg.InflectVariation - 0.2) < 0.05,
-                () => Edit(s => s.InflectVariation = 0.2)),
-            new(95, 9, "Natural", "radio", () => Math.Abs(cfg.InflectVariation - 0.667) < 0.05,
-                () => Edit(s => s.InflectVariation = 0.667)),
-            new(96, 9, "Expressive", "radio", () => Math.Abs(cfg.InflectVariation - 1.0) < 0.05,
-                () => Edit(s => s.InflectVariation = 1.0)),
+            new(4, 0, "Voice"),
+            new(40, 4, "Heart (best)", "radio", () => cfg.Voice == "heart", () => Edit(s => s.Voice = "heart")),
+            new(41, 4, "Heart Turbo (lightest)", "radio", () => cfg.Voice == "heart-turbo", () => Edit(s => s.Voice = "heart-turbo")),
             new(5, 0, "Wiggle"),
             new(51, 5, "Wiggle to read", "checkmark", () => cfg.WiggleEnabled, () => Edit(s => s.WiggleEnabled = !s.WiggleEnabled)),
             new(52, 5, "Pop sound", "checkmark", () => cfg.WigglePop, () => Edit(s => s.WigglePop = !s.WigglePop)),
@@ -140,11 +66,7 @@ static class Tray
             new(56, 5, "Stubborn", "radio", () => cfg.WiggleFeel == "stubborn",
                 () => Edit(s => Settings.ApplyWiggleFeel(s, "stubborn"))),
             new(6, 0, "Open settings file", Click: () => Start("xdg-open", Settings.FilePath)),
-            new(7, 0, "Quit", Click: () =>
-            {
-                InflectEngine.StopWorker(); // free the ~model RAM when the tray goes away
-                Quit();
-            }),
+            new(7, 0, "Quit", Click: Quit),
         };
 
         int id = 31;
@@ -559,7 +481,7 @@ static class Tray
 
     // Reload from disk; only announce a layout change when the tick-relevant state truly moved.
     // Announcing on every AboutToShow makes gnome-shell rebuild the menu mid-hover, which kills
-    // submenus before they can open — that was the "Speed/Engine won't expand" bug.
+    // submenus before they can open — that was the "Speed won't expand" bug.
     //
     // Always return true when a speak is in flight so the Status row re-renders with the
     // latest "synthesizing 3/12" line — but only for the root (id 0) path; AboutToShow on a
@@ -568,10 +490,9 @@ static class Tray
     {
         Settings fresh = Settings.Load();
         bool settingsChanged = fresh.MuteClaude != cfg.MuteClaude
-                               || fresh.Engine != cfg.Engine
+                               || fresh.Voice != cfg.Voice
                                || Math.Abs(fresh.Speed - cfg.Speed) > 0.001
                                || Math.Abs(fresh.Pitch - cfg.Pitch) > 0.001
-                               || Math.Abs(fresh.InflectVariation - cfg.InflectVariation) > 0.001
                                || fresh.WiggleEnabled != cfg.WiggleEnabled
                                || fresh.WiggleFeel != cfg.WiggleFeel
                                || fresh.WiggleFlips != cfg.WiggleFlips;
@@ -620,70 +541,6 @@ static class Tray
         catch (Exception e)
         {
             Console.Error.WriteLine($"{cmd} failed: {e.Message}");
-        }
-    }
-
-    // Run a console mode (e.g. --set-mimo-key) where the user can see and type into it.
-    // First installed terminal wins; each has its own "run command" syntax.
-    static void StartInTerminal(string cmd, string arg)
-    {
-        (string Term, string[] Pre)[] terminals =
-        [
-            ("kitty", ["--hold"]),        // --hold keeps the window up if the prompt exits early
-            ("ghostty", ["-e"]),
-            ("alacritty", ["-e"]),
-            ("foot", []),
-            ("gnome-terminal", ["--"]),
-            ("konsole", ["-e"]),
-            ("xterm", ["-e"]),
-        ];
-
-        foreach (var (term, pre) in terminals)
-        {
-            if (!HasCmd(term))
-            {
-                continue;
-            }
-
-            try
-            {
-                var psi = new ProcessStartInfo(term);
-                foreach (string p in pre)
-                {
-                    psi.ArgumentList.Add(p);
-                }
-
-                psi.ArgumentList.Add(cmd);
-                psi.ArgumentList.Add(arg);
-                Process.Start(psi);
-                return;
-            }
-            catch (Exception e)
-            {
-                Console.Error.WriteLine($"{term} failed: {e.Message}");
-            }
-        }
-
-        Console.Error.WriteLine($"no terminal found — run manually: {cmd} {arg}");
-    }
-
-    static bool HasCmd(string cmd)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("bash", $"-lc \"command -v {cmd}\"")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            using var p = Process.Start(psi)!;
-            string o = p.StandardOutput.ReadToEnd();
-            p.WaitForExit();
-            return p.ExitCode == 0 && o.Trim().Length > 0;
-        }
-        catch (Exception)
-        {
-            return false;
         }
     }
 

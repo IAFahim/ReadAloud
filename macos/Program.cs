@@ -21,7 +21,7 @@ using System.Text.RegularExpressions;
 //   touch ~/.claude/tts-off  = mute the Claude hook (rm the file to unmute)
 //
 // Knobs live in ~/.config/readaloud/settings.json (shared ../Settings.cs, same file as Linux).
-// This port honours Speed and MuteClaude. Engine / Pitch / GoogleLang / SpdRate / Wiggle* /
+// This port honours Speed and MuteClaude. Voice / Pitch / Wiggle* /
 // Shortcut are Linux-only knobs and are ignored here: macOS always uses the built-in `say`,
 // whose voice is picked in System Settings > Accessibility > Spoken Content (`say -v ?` lists them).
 
@@ -80,7 +80,7 @@ static string PidFile() => Path.Combine(Path.GetTempPath(), "readaloud.pid");
 //   original's behaviour and it is worth the six lines.
 //   `killall say` is then just the sweep at the end: it kills an orphaned `say` left behind by a
 //   run that was SIGKILLed before its child died, which the pidfile can never reach. It is the
-//   exact analogue of the Linux version's trailing `spd-say -C`.
+//   only way to silence speech another process started.
 static void StopPrevious(bool isHook)
 {
     try
@@ -225,7 +225,7 @@ static void Sh(string cmd, params string[] args)
 
 // Claude Code hook JSON -> transcript path -> last assistant message text.
 // Copied from the Linux Program.cs on purpose: the hook payload contract is shared, and a shim
-// project that reached back into the Linux file would drag ffplay/spd-say along with it.
+// project that reached back into the Linux file would drag ffplay and the voice engine along with it.
 static string LastAssistantText(string hookJson)
 {
     try

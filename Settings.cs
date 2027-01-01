@@ -1,28 +1,12 @@
 using System.Text.Json;
 
-// Shared contract between the speaker (Program.cs / Engines.cs) and the tray app (Tray.cs).
+// Shared contract between the speaker (Program.cs / Voice.cs) and the tray app (Tray.cs).
 // Lives at ~/.config/readaloud/settings.json — the tray edits it, every speak run reads it fresh.
 public sealed class Settings
 {
     public double Speed { get; set; } = 2.5;  // playback tempo multiplier, 0.5 .. 3.0
     public double Pitch { get; set; } = 1.0;  // 1.0 = natural
-    public string Engine { get; set; } = "heygen";  // "heygen" | "mimo" | "google" | "inflect" | "spd"
-    public string GoogleLang { get; set; } = "en";
-    public int SpdRate { get; set; } = 0;     // -100..100, spd engine only
-    // HeyGen Voice Turbo: free through Nov 30 2026, top of the TTS blind leaderboard.
-    // Key from HEYGEN_API_KEY env or HeygenApiKey here; voice = any id from GET /v2/voices.
-    // HeygenSpeedFactor slows just this engine (its voices run fast): 0.7 = 70% of
-    // global tempo. Google lead-in and MiMo are untouched.
-    public string HeygenApiKey { get; set; } = "";
-    public string HeygenVoiceId { get; set; } = HeygenEngine.DefaultVoice;
-    public double HeygenSpeedFactor { get; set; } = 0.7;
-    // MiMo (Xiaomi) cloud voice, free for now: key from MIMO_API_KEY env or MimoApiKey here.
-    // MimoStyle is an optional delivery hint, e.g. "calm documentary narrator".
-    public string MimoApiKey { get; set; } = "";
-    public string MimoStyle { get; set; } = "";
-    // Inflect-Micro-v2 (local neural): seed fixes the random sample; variation is steadiness (0..1)
-    public int InflectSeed { get; set; } = 7;
-    public double InflectVariation { get; set; } = 0.667;
+    public string Voice { get; set; } = "heart"; // "heart" (best) | "heart-turbo" (lightest); Linux only
     public bool MuteClaude { get; set; } = true; // Claude auto-read off by default (voices trample with multi-agent)
     public bool WiggleEnabled { get; set; } = true; // shake the mouse over a selection to read it
     public bool WigglePop { get; set; } = true;     // little pop sound when a wiggle is caught
@@ -124,14 +108,9 @@ public sealed class Settings
             Pitch = 1.0;
         }
 
-        if (Engine is not ("heygen" or "mimo" or "google" or "inflect" or "spd"))
+        if (Voice is not ("heart" or "heart-turbo"))
         {
-            Engine = "heygen";
-        }
-
-        if (HeygenSpeedFactor <= 0 || HeygenSpeedFactor > 2.0)
-        {
-            HeygenSpeedFactor = 0.7;
+            Voice = "heart";
         }
 
         if (string.IsNullOrWhiteSpace(WiggleFeel))
@@ -161,11 +140,6 @@ public sealed class Settings
         if (WiggleRepeatSec < 0 || WiggleRepeatSec > 600)
         {
             WiggleRepeatSec = 5;
-        }
-
-        if (string.IsNullOrWhiteSpace(GoogleLang))
-        {
-            GoogleLang = "en";
         }
     }
 }

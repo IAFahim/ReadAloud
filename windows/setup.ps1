@@ -217,9 +217,6 @@ if (-not (Test-Path $SettingsFile)) {
 {
   "Speed": 2.5,
   "Pitch": 1.0,
-  "Engine": "spd",
-  "GoogleLang": "en",
-  "SpdRate": 0,
   "MuteClaude": true,
   "WiggleEnabled": true,
   "WigglePop": true,

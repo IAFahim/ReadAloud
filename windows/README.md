@@ -161,7 +161,6 @@ both platforms at once.
 | `windows\ConsoleSelection.cs` | reads the selection of a console window without pressing a key |
 | `windows\PiperVoice.cs` | the offline neural voice, used when Windows has no SAPI voice |
 | `windows\PopSound.cs` | the soft pop that acknowledges a wiggle |
-| `windows\HeygenStub.cs` | keeps the shared `Settings.cs` compiling here (`HeygenEngine` lives in the Linux-only `Engines.cs`) |
 
 Every file in `windows` is wrapped in `#if READALOUD_WINDOWS`, because the Linux project at the
 repo root compiles every C sharp file it can find and would otherwise pull the Windows only code
